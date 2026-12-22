@@ -1,0 +1,184 @@
+package com.example.data.media
+
+import android.content.Context
+import android.graphics.Bitmap
+import android.media.MediaMetadataRetriever
+import android.net.Uri
+import android.provider.OpenableColumns
+import android.util.Log
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.withContext
+import java.io.File
+import java.io.FileOutputStream
+import kotlin.math.max
+import kotlin.math.roundToInt
+
+private const val TAG = "VideoMetadataHelper"
+
+data class LocalVideoInfo(
+    val uri: String,
+    val displayName: String,
+    val durationSeconds: Int,
+    val width: Int,
+    val height: Int,
+    val thumbnailPath: String?
+)
+
+data class SampledKeyframe(
+    val timestampSeconds: Int,
+    val bitmap: Bitmap
+)
+
+object VideoMetadataHelper {
+    suspend fun inspectVideo(context: Context, uri: Uri): LocalVideoInfo = withContext(Dispatchers.IO) {
+        val displayName = resolveDisplayName(context, uri)
+        val retriever = MediaMetadataRetriever()
+        var durationSeconds = 0
+        var width = 0
+        var height = 0
+        var thumbnailPath: String? = null
+
+        try {
+            retriever.setDataSource(context, uri)
+            val durationMs = retriever.extractMetadata(
+                MediaMetadataRetriever.METADATA_KEY_DURATION
+            )?.toLongOrNull() ?: 0L
+            durationSeconds = (durationMs / 1000L).toInt().coerceAtLeast(1)
+
+            width = retriever.extractMetadata(
+                MediaMetadataRetriever.METADATA_KEY_VIDEO_WIDTH
+            )?.toIntOrNull() ?: 0
+            height = retriever.extractMetadata(
+                MediaMetadataRetriever.METADATA_KEY_VIDEO_HEIGHT
+            )?.toIntOrNull() ?: 0
+
+            val frameTimeUs = (durationMs.coerceAtLeast(1000L) * 1000L) / 5L
+            val frame = retriever.getFrameAtTime(frameTimeUs, MediaMetadataRetriever.OPTION_CLOSEST_SYNC)
+                ?: retriever.getFrameAtTime(0L, MediaMetadataRetriever.OPTION_CLOSEST_SYNC)
+            if (frame != null) {
+                thumbnailPath = saveThumbnail(context, frame, "thumb_${System.currentTimeMillis()}.jpg")
+            }
+        } catch (e: Exception) {
+            Log.e(TAG, "Failed to inspect video metadata for $uri", e)
+        } finally {
+            try {
+                retriever.release()
+            } catch (_: Exception) {
+            }
+        }
+
+        LocalVideoInfo(
+            uri = uri.toString(),
+            displayName = displayName,
+            durationSeconds = durationSeconds,
+            width = width,
+            height = height,
+            thumbnailPath = thumbnailPath
+        )
+    }
+
+    suspend fun sampleKeyframes(
+        context: Context,
+        uri: Uri,
+        durationSeconds: Int,
+        maxFrames: Int = 6
+    ): List<SampledKeyframe> = withContext(Dispatchers.IO) {
+        val frames = mutableListOf<SampledKeyframe>()
+        val retriever = MediaMetadataRetriever()
+        try {
+            retriever.setDataSource(context, uri)
+            val safeDuration = durationSeconds.coerceAtLeast(1)
+            val count = maxFrames.coerceIn(1, 6)
+            for (i in 0 until count) {
+                val fraction = (i + 0.5) / count.toDouble()
+                val second = (safeDuration * fraction).roundToInt().coerceIn(0, safeDuration - 1)
+                val timeUs = second * 1_000_000L
+                val raw = retriever.getFrameAtTime(timeUs, MediaMetadataRetriever.OPTION_CLOSEST_SYNC)
+                if (raw != null) {
+                    val scaled = scaleBitmap(raw, maxSide = 512)
+                    if (scaled !== raw) {
+                        raw.recycle()
+                    }
+                    frames.add(SampledKeyframe(timestampSeconds = second, bitmap = scaled))
+                }
+            }
+        } catch (e: Exception) {
+            Log.w(TAG, "Keyframe sampling stopped early for $uri", e)
+        } finally {
+            try {
+                retriever.release()
+            } catch (_: Exception) {
+            }
+        }
+        frames
+    }
+
+    suspend fun extractFrameThumbnail(
+        context: Context,
+        uri: Uri,
+        timestampSeconds: Int,
+        filePrefix: String
+    ): String? = withContext(Dispatchers.IO) {
+        val retriever = MediaMetadataRetriever()
+        try {
+            retriever.setDataSource(context, uri)
+            val frame = retriever.getFrameAtTime(
+                timestampSeconds.coerceAtLeast(0) * 1_000_000L,
+                MediaMetadataRetriever.OPTION_CLOSEST_SYNC
+            )
+            frame?.let {
+                val saved = saveThumbnail(context, it, "${filePrefix}_${timestampSeconds}.jpg")
+                it.recycle()
+                saved
+            }
+        } catch (e: Exception) {
+            Log.w(TAG, "Could not extract frame at ${timestampSeconds}s", e)
+            null
+        } finally {
+            try {
+                retriever.release()
+            } catch (_: Exception) {
+            }
+        }
+    }
+
+    private fun saveThumbnail(context: Context, bitmap: Bitmap, fileName: String): String? {
+        return try {
+            val dir = File(context.filesDir, "thumbnails").apply { mkdirs() }
+            val file = File(dir, fileName)
+            val scaled = scaleBitmap(bitmap, maxSide = 640)
+            FileOutputStream(file).use { out ->
+                scaled.compress(Bitmap.CompressFormat.JPEG, 82, out)
+            }
+            if (scaled !== bitmap) {
+                scaled.recycle()
+            }
+            file.absolutePath
+        } catch (e: Exception) {
+            Log.e(TAG, "Failed to save thumbnail", e)
+            null
+        }
+    }
+
+    private fun scaleBitmap(source: Bitmap, maxSide: Int): Bitmap {
+        val longest = max(source.width, source.height)
+        if (longest <= maxSide || longest == 0) return source
+        val scale = maxSide.toFloat() / longest.toFloat()
+        val w = (source.width * scale).roundToInt().coerceAtLeast(1)
+        val h = (source.height * scale).roundToInt().coerceAtLeast(1)
+        return Bitmap.createScaledBitmap(source, w, h, true)
+    }
+
+    private fun resolveDisplayName(context: Context, uri: Uri): String {
+        return try {
+            context.contentResolver.query(uri, arrayOf(OpenableColumns.DISPLAY_NAME), null, null, null)
+                ?.use { cursor ->
+                    if (cursor.moveToFirst()) {
+                        cursor.getString(0)?.substringBeforeLast('.')
+                    } else null
+                } ?: uri.lastPathSegment?.substringAfterLast('/')?.substringBeforeLast('.') ?: "Uploaded Video"
+        } catch (_: Exception) {
+            "Uploaded Video"
+        }
+    }
+}

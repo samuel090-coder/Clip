@@ -1,0 +1,79 @@
+<resources>
+    <string name="app_name">ClipForge</string>
+
+    <!-- Navigation -->
+    <string name="nav_studio">Studio</string>
+    <string name="nav_library">Library</string>
+    <string name="nav_export_hub">Presets</string>
+
+    <!-- Studio Home -->
+    <string name="studio_tagline">AI Highlight Clipper</string>
+    <string name="studio_headline">Turn long videos into viral 1-minute clips</string>
+    <string name="studio_subtitle">Upload from your device or paste a YouTube link. Gemini finds the best moments and writes punchy captions automatically.</string>
+    <string name="studio_source_local">Upload Video</string>
+    <string name="studio_source_local_desc">MP4, MOV, MKV from gallery</string>
+    <string name="studio_source_youtube">YouTube Link</string>
+    <string name="studio_source_youtube_desc">Paste any video URL</string>
+    <string name="youtube_url_label">YouTube Video URL</string>
+    <string name="youtube_url_hint">https://youtube.com/watch?v=...</string>
+    <string name="fetch_video_info">Fetch Info</string>
+    <string name="video_context_label">Video topic or transcript notes (optional)</string>
+    <string name="video_context_hint">Add key moments, podcast topic, or paste transcript lines to sharpen AI highlight detection…</string>
+    <string name="pick_video_cta">Choose Video from Device</string>
+    <string name="change_video_cta">Change Video</string>
+    <string name="generate_clips_cta">Generate %1$d AI Clips</string>
+    <string name="clip_settings_title">AI Generation Settings</string>
+    <string name="clip_count_label">Number of Clips</string>
+    <string name="clip_length_label">Target Clip Length</string>
+    <string name="caption_style_label">AI Caption Style</string>
+    <string name="youtube_notice">Note: ClipForge analyzes YouTube metadata and transcript notes to plan 1-minute highlights and captions. It does not download copyrighted YouTube streams.</string>
+    <string name="error_invalid_youtube">Please enter a valid YouTube video URL.</string>
+    <string name="error_no_video">Select a video file or paste a valid YouTube link first.</string>
+    <string name="error_no_youtube_context">Could not fetch YouTube info. Check the URL or enter the video title/duration manually.</string>
+    <string name="recent_projects_title">Recent Projects</string>
+    <string name="view_all_library">View All</string>
+
+    <!-- Processing -->
+    <string name="processing_title">Forging Your Highlights</string>
+    <string name="processing_cancel">Cancel</string>
+    <string name="processing_retry">Try Again</string>
+    <string name="processing_back">Back to Studio</string>
+
+    <!-- Library -->
+    <string name="library_title">Your Clips</string>
+    <string name="library_empty_title">No clips yet</string>
+    <string name="library_empty_desc">Upload a video or paste a YouTube link in the Studio tab to let AI detect your best 1-minute moments.</string>
+    <string name="library_empty_cta">Open Studio</string>
+    <string name="search_clips_hint">Search clips, captions, or projects…</string>
+    <string name="filter_all">All</string>
+    <string name="filter_local">Device</string>
+    <string name="filter_youtube">YouTube</string>
+    <string name="filter_high_score">Top Score</string>
+    <string name="filter_favorites">Saved</string>
+    <string name="action_delete_project">Delete Project</string>
+
+    <!-- Editor -->
+    <string name="editor_title">Clip Editor</string>
+    <string name="editor_export_cta">Export Clip</string>
+    <string name="editor_copy_caption">Copy Caption</string>
+    <string name="editor_share_caption">Share</string>
+    <string name="editor_regenerate_caption">Regenerate with AI</string>
+    <string name="editor_caption_copied">Caption copied to clipboard</string>
+    <string name="editor_save_changes">Save Changes</string>
+    <string name="editor_saved">Changes saved</string>
+    <string name="editor_open_youtube">Open Timestamp on YouTube</string>
+    <string name="editor_export_success">Saved clip to Movies/ClipForge</string>
+    <string name="editor_youtube_preview_note">YouTube preview thumbnail — use the button below to jump directly to this exact highlight timestamp on YouTube.</string>
+
+    <!-- Presets -->
+    <string name="presets_title">Creator Presets</string>
+    <string name="presets_subtitle">Default styles and target formats applied when generating new highlight reels.</string>
+
+    <!-- Accessibility -->
+    <string name="cd_back">Navigate back</string>
+    <string name="cd_play_pause">Play or pause preview</string>
+    <string name="cd_favorite">Toggle saved</string>
+    <string name="cd_delete">Delete item</string>
+    <string name="cd_ai_spark">AI highlight sparkle</string>
+    <string name="cd_aspect_ratio">Switch aspect ratio preview</string>
+</resources>

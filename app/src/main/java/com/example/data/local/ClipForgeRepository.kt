@@ -1,0 +1,36 @@
+package com.example.data.local
+
+import kotlinx.coroutines.flow.Flow
+
+class ClipForgeRepository(private val dao: ClipForgeDao) {
+    val allProjects: Flow<List<VideoProjectEntity>> = dao.observeAllProjects()
+    val allClips: Flow<List<GeneratedClipEntity>> = dao.observeAllClips()
+
+    fun observeClip(clipId: Long): Flow<GeneratedClipEntity?> = dao.observeClipById(clipId)
+
+    fun observeClipsForProject(projectId: Long): Flow<List<GeneratedClipEntity>> =
+        dao.observeClipsForProject(projectId)
+
+    suspend fun getClip(clipId: Long): GeneratedClipEntity? = dao.getClipById(clipId)
+
+    suspend fun saveProjectWithClips(
+        project: VideoProjectEntity,
+        clipsBuilder: (projectId: Long) -> List<GeneratedClipEntity>
+    ): Long {
+        val projectId = dao.insertProject(project)
+        val clips = clipsBuilder(projectId)
+        dao.insertClips(clips)
+        return projectId
+    }
+
+    suspend fun updateClip(clip: GeneratedClipEntity) = dao.updateClip(clip)
+
+    suspend fun setFavorite(clipId: Long, favorite: Boolean) = dao.setClipFavorite(clipId, favorite)
+
+    suspend fun markExported(clipId: Long, exportedUri: String) =
+        dao.updateClipExportedUri(clipId, exportedUri)
+
+    suspend fun deleteProject(projectId: Long) = dao.deleteProject(projectId)
+
+    suspend fun deleteClip(clipId: Long) = dao.deleteClip(clipId)
+}

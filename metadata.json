@@ -1,0 +1,6 @@
+{
+  "name": "ClipForge",
+  "description": "AI-powered video clipping studio that transforms uploaded videos and YouTube links into 1-minute highlight clips with custom captions.",
+  "requestFramePermissions": [],
+  "majorCapabilities": ["MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"]
+}
