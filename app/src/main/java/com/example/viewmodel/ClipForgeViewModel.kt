@@ -494,10 +494,14 @@ class ClipForgeViewModel(application: Application) : AndroidViewModel(applicatio
                 throw e
             } catch (e: Exception) {
                 Log.e(TAG, "Failed to generate highlights", e)
-                _processingState.value = ProcessingState.Error(
-                    e.localizedMessage?.takeIf { it.isNotBlank() }
+                val rawMessage = e.localizedMessage.orEmpty()
+                val friendlyMessage = if (rawMessage.contains("Default FirebaseApp is not initialized", ignoreCase = true)) {
+                    "Firebase isn't configured in this APK build (missing google-services.json). Rebuild the APK with app/google-services.json included."
+                } else {
+                    rawMessage.takeIf { it.isNotBlank() }
                         ?: "Could not generate highlights right now. Please try again."
-                )
+                }
+                _processingState.value = ProcessingState.Error(friendlyMessage)
             } finally {
                 keyframes.forEach { kf ->
                     if (!kf.bitmap.isRecycled) kf.bitmap.recycle()
