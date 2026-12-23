@@ -2,6 +2,8 @@ package com.example.data.media
 
 import android.content.ContentValues
 import android.content.Context
+import android.media.MediaMetadataRetriever
+import android.media.MediaScannerConnection
 import android.net.Uri
 import android.os.Build
 import android.os.Environment
@@ -27,12 +29,14 @@ import androidx.media3.transformer.VideoEncoderSettings
 import com.example.data.local.ClipAspectRatio
 import com.example.data.local.ExportQuality
 import com.example.data.local.ScreenFitMode
+import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.suspendCancellableCoroutine
 import kotlinx.coroutines.withContext
 import java.io.File
 import java.io.FileInputStream
+import java.util.Locale
 import kotlin.coroutines.resume
 import kotlin.coroutines.resumeWithException
 
@@ -45,6 +49,11 @@ data class ClipExportResult(
     val widthPx: Int,
     val heightPx: Int,
     val note: String? = null
+)
+
+data class TextExportResult(
+    val outputUri: String,
+    val displayPath: String
 )
 
 object ClipExporter {
@@ -66,6 +75,20 @@ object ClipExporter {
             .trim('_')
             .take(36)
             .ifBlank { "clipforge_clip" }
+
+        // Read actual source duration so clipping bounds never exceed the real file duration.
+        val actualDurationMs = readActualDurationMs(context, sourceUri)
+        val safeStartMs = if (actualDurationMs != null && actualDurationMs > 1000L) {
+            (startSeconds.coerceAtLeast(0) * 1000L).coerceAtMost(actualDurationMs - 1000L)
+        } else {
+            startSeconds.coerceAtLeast(0) * 1000L
+        }
+        val requestedEndMs = endSeconds.coerceAtLeast(startSeconds + 1) * 1000L
+        val safeEndMs = if (actualDurationMs != null && actualDurationMs > safeStartMs + 500L) {
+            requestedEndMs.coerceIn(safeStartMs + 500L, actualDurationMs)
+        } else {
+            requestedEndMs.coerceAtLeast(safeStartMs + 1000L)
+        }
 
         val attemptOrder = buildList {
             add(quality)
@@ -91,17 +114,18 @@ object ClipExporter {
                     context = context,
                     sourceUri = sourceUri,
                     outputFile = cacheOut,
-                    startSeconds = startSeconds,
-                    endSeconds = endSeconds,
+                    startMs = safeStartMs,
+                    endMs = safeEndMs,
                     widthPx = widthPx,
                     heightPx = heightPx,
                     fitMode = fitMode,
                     bitrateBps = attemptQuality.bitrateBps,
+                    applyPresentationEffect = true,
                     onProgress = onProgress
                 )
 
                 onProgress(0.99f)
-                val (outputUri, displayPath) = persistToMovies(context, cacheOut, fileName)
+                val (outputUri, displayPath) = persistVideoToMovies(context, cacheOut, fileName)
                 delay(120)
                 onProgress(1f)
 
@@ -117,19 +141,156 @@ object ClipExporter {
                     heightPx = heightPx,
                     note = fallbackNote
                 )
+            } catch (e: CancellationException) {
+                cacheOut.delete()
+                throw e
+            } catch (e: SecurityException) {
+                cacheOut.delete()
+                throw IllegalStateException(
+                    "Video permission expired. Tap 'Attach Video File' to re-select it and export.",
+                    e
+                )
             } catch (e: Exception) {
                 lastError = e
                 cacheOut.delete()
-                if (e is kotlinx.coroutines.CancellationException) throw e
                 Log.w(
                     TAG,
-                    "Export attempt at ${attemptQuality.label} (${widthPx}×${heightPx}) failed; checking fallback",
+                    "Export attempt at ${attemptQuality.label} (${widthPx}×${heightPx}) failed; trying next fallback",
                     e
                 )
             }
         }
 
-        throw lastError ?: IllegalStateException("Could not export this video clip on your device.")
+        // Final compatibility fallback: trim directly at original source resolution without re-scaling effects.
+        val fallbackName = "${safeName}_original_${System.currentTimeMillis()}.mp4"
+        val fallbackOut = File(context.cacheDir, "exports/$fallbackName").apply {
+            parentFile?.mkdirs()
+            if (exists()) delete()
+        }
+        return try {
+            runTransformerAttempt(
+                context = context,
+                sourceUri = sourceUri,
+                outputFile = fallbackOut,
+                startMs = safeStartMs,
+                endMs = safeEndMs,
+                widthPx = 0,
+                heightPx = 0,
+                fitMode = fitMode,
+                bitrateBps = 0,
+                applyPresentationEffect = false,
+                onProgress = onProgress
+            )
+            onProgress(0.99f)
+            val (outputUri, displayPath) = persistVideoToMovies(context, fallbackOut, fallbackName)
+            delay(120)
+            onProgress(1f)
+            ClipExportResult(
+                outputUri = outputUri,
+                displayPath = displayPath,
+                appliedQualityLabel = "Original Quality",
+                widthPx = 0,
+                heightPx = 0,
+                note = "Exported in original source resolution for maximum compatibility on this device."
+            )
+        } catch (e: CancellationException) {
+            fallbackOut.delete()
+            throw e
+        } catch (e: Exception) {
+            fallbackOut.delete()
+            Log.e(TAG, "Final compatibility export failed", e)
+            throw lastError ?: e
+        }
+    }
+
+    suspend fun exportYouTubeClipPlan(
+        context: Context,
+        clipTitle: String,
+        youtubeUrl: String,
+        startSeconds: Int,
+        endSeconds: Int,
+        captionHook: String,
+        captionText: String,
+        highlightReason: String,
+        sourceLabel: String = "YouTube"
+    ): TextExportResult = withContext(Dispatchers.IO) {
+        val safeName = clipTitle
+            .replace(Regex("[^a-zA-Z0-9_-]+"), "_")
+            .trim('_')
+            .take(36)
+            .ifBlank { "clipforge_plan" }
+        val fileName = "${safeName}_${System.currentTimeMillis()}.txt"
+        val content = buildString {
+            appendLine("ClipForge Highlight Plan ($sourceLabel)")
+            appendLine("================================")
+            appendLine("Title: $clipTitle")
+            appendLine("Source ($sourceLabel): $youtubeUrl")
+            appendLine("Clip Window: ${formatSrtTime(startSeconds)} -> ${formatSrtTime(endSeconds)}")
+            appendLine("Duration: ${(endSeconds - startSeconds).coerceAtLeast(1)} seconds")
+            appendLine()
+            appendLine("Opening Hook:")
+            appendLine(captionHook)
+            appendLine()
+            appendLine("Custom Caption:")
+            appendLine(captionText)
+            appendLine()
+            appendLine("Why AI Selected This Moment:")
+            appendLine(highlightReason)
+        }
+
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
+            val values = ContentValues().apply {
+                put(MediaStore.Downloads.DISPLAY_NAME, fileName)
+                put(MediaStore.Downloads.MIME_TYPE, "text/plain")
+                put(MediaStore.Downloads.RELATIVE_PATH, "${Environment.DIRECTORY_DOWNLOADS}/ClipForge")
+                put(MediaStore.Downloads.IS_PENDING, 1)
+            }
+            val resolver = context.contentResolver
+            val uri = resolver.insert(MediaStore.Downloads.EXTERNAL_CONTENT_URI, values)
+                ?: throw IllegalStateException("Could not save highlight plan to Downloads.")
+            try {
+                resolver.openOutputStream(uri)?.use { out ->
+                    out.write(content.toByteArray(Charsets.UTF_8))
+                } ?: throw IllegalStateException("Could not open Downloads output stream.")
+                values.clear()
+                values.put(MediaStore.Downloads.IS_PENDING, 0)
+                resolver.update(uri, values, null, null)
+                TextExportResult(
+                    outputUri = uri.toString(),
+                    displayPath = "Downloads/ClipForge/$fileName"
+                )
+            } catch (e: Exception) {
+                resolver.delete(uri, null, null)
+                throw e
+            }
+        } else {
+            val dir = File(
+                context.getExternalFilesDir(Environment.DIRECTORY_DOWNLOADS),
+                "ClipForge"
+            ).apply { mkdirs() }
+            val dest = File(dir, fileName)
+            dest.writeText(content, Charsets.UTF_8)
+            MediaScannerConnection.scanFile(context, arrayOf(dest.absolutePath), arrayOf("text/plain"), null)
+            TextExportResult(
+                outputUri = Uri.fromFile(dest).toString(),
+                displayPath = dest.absolutePath
+            )
+        }
+    }
+
+    private fun readActualDurationMs(context: Context, uri: Uri): Long? {
+        val retriever = MediaMetadataRetriever()
+        return try {
+            retriever.setDataSource(context, uri)
+            retriever.extractMetadata(MediaMetadataRetriever.METADATA_KEY_DURATION)?.toLongOrNull()
+        } catch (_: Exception) {
+            null
+        } finally {
+            try {
+                retriever.release()
+            } catch (_: Exception) {
+            }
+        }
     }
 
     @OptIn(UnstableApi::class)
@@ -137,17 +298,15 @@ object ClipExporter {
         context: Context,
         sourceUri: Uri,
         outputFile: File,
-        startSeconds: Int,
-        endSeconds: Int,
+        startMs: Long,
+        endMs: Long,
         widthPx: Int,
         heightPx: Int,
         fitMode: ScreenFitMode,
         bitrateBps: Int,
+        applyPresentationEffect: Boolean,
         onProgress: (Float) -> Unit
     ): File {
-        val startMs = startSeconds.coerceAtLeast(0) * 1000L
-        val endMs = endSeconds.coerceAtLeast(startSeconds + 1) * 1000L
-
         val clippingConfig = MediaItem.ClippingConfiguration.Builder()
             .setStartPositionMs(startMs)
             .setEndPositionMs(endMs)
@@ -158,35 +317,45 @@ object ClipExporter {
             .setClippingConfiguration(clippingConfig)
             .build()
 
-        val layoutMode = when (fitMode) {
-            ScreenFitMode.FILL_CROP -> Presentation.LAYOUT_SCALE_TO_FIT_WITH_CROP
-            ScreenFitMode.SCREEN_FIT -> Presentation.LAYOUT_SCALE_TO_FIT
+        val editedItemBuilder = EditedMediaItem.Builder(mediaItem)
+        if (applyPresentationEffect && widthPx > 0 && heightPx > 0) {
+            val layoutMode = when (fitMode) {
+                ScreenFitMode.FILL_CROP -> Presentation.LAYOUT_SCALE_TO_FIT_WITH_CROP
+                ScreenFitMode.SCREEN_FIT -> Presentation.LAYOUT_SCALE_TO_FIT
+            }
+            val videoEffects: List<Effect> = listOf(
+                Presentation.createForWidthAndHeight(widthPx, heightPx, layoutMode)
+            )
+            editedItemBuilder.setEffects(Effects(emptyList(), videoEffects))
         }
-        val videoEffects: List<Effect> = listOf(
-            Presentation.createForWidthAndHeight(widthPx, heightPx, layoutMode)
-        )
+        val editedItem = editedItemBuilder.build()
 
-        val editedItem = EditedMediaItem.Builder(mediaItem)
-            .setEffects(Effects(emptyList(), videoEffects))
-            .build()
-
-        val encoderFactory = DefaultEncoderFactory.Builder(context)
-            .setRequestedVideoEncoderSettings(
+        val encoderFactoryBuilder = DefaultEncoderFactory.Builder(context)
+            .setEnableFallback(true)
+        if (bitrateBps > 0) {
+            encoderFactoryBuilder.setRequestedVideoEncoderSettings(
                 VideoEncoderSettings.Builder()
                     .setBitrate(bitrateBps)
                     .build()
             )
-            .setEnableFallback(true)
-            .build()
+        }
+        val encoderFactory = encoderFactoryBuilder.build()
 
         val mainHandler = Handler(Looper.getMainLooper())
         var activeTransformer: Transformer? = null
+        var pollRunnable: Runnable? = null
 
         return suspendCancellableCoroutine { continuation ->
             mainHandler.post {
                 try {
+                    val stopPolling = {
+                        pollRunnable?.let { mainHandler.removeCallbacks(it) }
+                        pollRunnable = null
+                    }
+
                     val listener = object : Transformer.Listener {
                         override fun onCompleted(composition: Composition, exportResult: ExportResult) {
+                            stopPolling()
                             if (continuation.isActive) {
                                 continuation.resume(outputFile)
                             }
@@ -197,6 +366,7 @@ object ClipExporter {
                             exportResult: ExportResult,
                             exportException: ExportException
                         ) {
+                            stopPolling()
                             Log.e(TAG, "Export error at ${widthPx}x${heightPx}", exportException)
                             if (continuation.isActive) {
                                 continuation.resumeWithException(exportException)
@@ -213,7 +383,7 @@ object ClipExporter {
                     transformer.start(editedItem, outputFile.absolutePath)
 
                     val progressHolder = ProgressHolder()
-                    val pollRunnable = object : Runnable {
+                    val runnable = object : Runnable {
                         override fun run() {
                             if (!continuation.isActive) return
                             try {
@@ -226,7 +396,8 @@ object ClipExporter {
                             mainHandler.postDelayed(this, 200L)
                         }
                     }
-                    mainHandler.post(pollRunnable)
+                    pollRunnable = runnable
+                    mainHandler.post(runnable)
                 } catch (e: Exception) {
                     if (continuation.isActive) {
                         continuation.resumeWithException(e)
@@ -236,6 +407,8 @@ object ClipExporter {
 
             continuation.invokeOnCancellation {
                 mainHandler.post {
+                    pollRunnable?.let { mainHandler.removeCallbacks(it) }
+                    pollRunnable = null
                     try {
                         activeTransformer?.cancel()
                     } catch (_: Exception) {
@@ -245,11 +418,15 @@ object ClipExporter {
         }
     }
 
-    private suspend fun persistToMovies(
+    private suspend fun persistVideoToMovies(
         context: Context,
         tempFile: File,
         fileName: String
     ): Pair<String, String> = withContext(Dispatchers.IO) {
+        if (!tempFile.exists() || tempFile.length() == 0L) {
+            throw IllegalStateException("Exported video file was empty. Try another quality or video.")
+        }
+
         if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
             val values = ContentValues().apply {
                 put(MediaStore.Video.Media.DISPLAY_NAME, fileName)
@@ -283,7 +460,21 @@ object ClipExporter {
             val dest = File(moviesDir, fileName)
             tempFile.copyTo(dest, overwrite = true)
             tempFile.delete()
+            MediaScannerConnection.scanFile(
+                context,
+                arrayOf(dest.absolutePath),
+                arrayOf("video/mp4"),
+                null
+            )
             Uri.fromFile(dest).toString() to dest.absolutePath
         }
+    }
+
+    private fun formatSrtTime(totalSeconds: Int): String {
+        val safe = totalSeconds.coerceAtLeast(0)
+        val h = safe / 3600
+        val m = (safe % 3600) / 60
+        val s = safe % 60
+        return String.format(Locale.US, "%02d:%02d:%02d,000", h, m, s)
     }
 }

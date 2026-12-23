@@ -99,10 +99,13 @@ fun SourceBadge(
     sourceType: String,
     modifier: Modifier = Modifier
 ) {
-    val isYouTube = sourceType == VideoSourceType.YOUTUBE.name
-    val tint = if (isYouTube) SparkCoral else NeonMint
-    val icon = if (isYouTube) Icons.Filled.PlayArrow else Icons.Filled.VideoFile
-    val label = if (isYouTube) "YouTube" else "Device"
+    val parsed = VideoSourceType.fromStored(sourceType)
+    val (tint, icon, label) = when (parsed) {
+        VideoSourceType.LOCAL -> Triple(NeonMint, Icons.Filled.VideoFile, "Device")
+        VideoSourceType.YOUTUBE -> Triple(SparkCoral, Icons.Filled.PlayArrow, "YouTube")
+        VideoSourceType.TIKTOK -> Triple(Color(0xFF25F4EE), Icons.Filled.PlayArrow, "TikTok")
+        VideoSourceType.FACEBOOK -> Triple(Color(0xFF60A5FA), Icons.Filled.PlayArrow, "Facebook")
+    }
 
     Surface(
         modifier = modifier,

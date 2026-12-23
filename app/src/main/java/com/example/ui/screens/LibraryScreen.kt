@@ -179,6 +179,8 @@ fun LibraryScreen(
                             selected = activeFilter == filter,
                             accent = when (filter) {
                                 LibraryFilter.YOUTUBE -> SparkCoral
+                                LibraryFilter.TIKTOK -> Color(0xFF25F4EE)
+                                LibraryFilter.FACEBOOK -> Color(0xFF60A5FA)
                                 LibraryFilter.LOCAL -> NeonMint
                                 else -> ElectricViolet
                             },

@@ -39,6 +39,19 @@ interface ClipForgeDao {
     @Query("UPDATE generated_clips SET exportedUri = :exportedUri WHERE id = :clipId")
     suspend fun updateClipExportedUri(clipId: Long, exportedUri: String)
 
+    @Query(
+        "UPDATE generated_clips SET sourceType = :sourceType, sourceUriOrUrl = :sourceUri, " +
+            "projectDurationSeconds = :durationSeconds, thumbnailPath = COALESCE(:thumbnailPath, thumbnailPath) " +
+            "WHERE id = :clipId"
+    )
+    suspend fun attachLocalVideoToClip(
+        clipId: Long,
+        sourceType: String,
+        sourceUri: String,
+        durationSeconds: Int,
+        thumbnailPath: String?
+    )
+
     @Query("DELETE FROM video_projects WHERE id = :projectId")
     suspend fun deleteProject(projectId: Long)
 

@@ -8,6 +8,9 @@ import android.content.Intent
 import android.net.Uri
 import android.widget.Toast
 import androidx.activity.compose.BackHandler
+import androidx.activity.compose.rememberLauncherForActivityResult
+import androidx.activity.result.PickVisualMediaRequest
+import androidx.activity.result.contract.ActivityResultContracts
 import androidx.annotation.OptIn
 import androidx.compose.animation.AnimatedVisibility
 import androidx.compose.foundation.BorderStroke
@@ -42,13 +45,18 @@ import androidx.compose.material.icons.filled.AutoAwesome
 import androidx.compose.material.icons.filled.Bookmark
 import androidx.compose.material.icons.filled.BookmarkBorder
 import androidx.compose.material.icons.filled.Check
+import androidx.compose.material.icons.filled.Close
 import androidx.compose.material.icons.filled.ContentCopy
 import androidx.compose.material.icons.filled.Download
+import androidx.compose.material.icons.filled.Fullscreen
+import androidx.compose.material.icons.filled.Info
 import androidx.compose.material.icons.filled.Pause
 import androidx.compose.material.icons.filled.PlayArrow
 import androidx.compose.material.icons.filled.Remove
 import androidx.compose.material.icons.filled.Save
 import androidx.compose.material.icons.filled.Share
+import androidx.compose.material.icons.filled.UploadFile
+import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.Button
 import androidx.compose.material3.ButtonDefaults
 import androidx.compose.material3.CircularProgressIndicator
@@ -63,7 +71,10 @@ import androidx.compose.material3.SnackbarHost
 import androidx.compose.material3.SnackbarHostState
 import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
+import androidx.compose.material3.TextButton
 import androidx.compose.runtime.Composable
+import androidx.compose.ui.window.Dialog
+import androidx.compose.ui.window.DialogProperties
 import androidx.compose.runtime.DisposableEffect
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
@@ -100,12 +111,14 @@ import com.example.data.local.ExportQuality
 import com.example.data.local.GeneratedClipEntity
 import com.example.data.local.ScreenFitMode
 import com.example.data.local.VideoSourceType
-import com.example.data.media.YouTubeUtils
-import com.example.ui.components.CaptionOverlayPreview
+import com.example.data.media.SocialLinkUtils
 import com.example.ui.components.ScoreBadge
+import com.example.ui.components.SocialEmbedPlayer
 import com.example.ui.components.SourceBadge
 import com.example.ui.components.WaveformTimelineBar
+import com.example.ui.components.YouTubeClipPlayer
 import com.example.ui.components.formatTimecode
+import com.example.ui.components.rememberYouTubePlayerController
 import com.example.ui.theme.ElectricViolet
 import com.example.ui.theme.NeonMint
 import com.example.ui.theme.SparkCoral
@@ -153,6 +166,14 @@ fun ClipEditorScreen(
         aspectRatio: ClipAspectRatio,
         fitMode: ScreenFitMode,
         quality: ExportQuality
+    ) -> Unit,
+    onAttachLocalVideo: (clipId: Long, uri: Uri) -> Unit,
+    onExportYouTubePlan: (
+        clip: GeneratedClipEntity,
+        startSeconds: Int,
+        endSeconds: Int,
+        captionHook: String,
+        captionText: String
     ) -> Unit,
     onClearMessage: () -> Unit,
     onResetExportState: () -> Unit
@@ -215,10 +236,39 @@ fun ClipEditorScreen(
     }
     val (exportWidthPx, exportHeightPx) = aspectRatio.resolutionFor(exportQuality)
 
-    val isLocal = clip.sourceType == VideoSourceType.LOCAL.name
-    var isPlaying by remember { mutableStateOf(false) }
+    val platform = VideoSourceType.fromStored(clip.sourceType)
+    val isLocal = platform == VideoSourceType.LOCAL
+    val hasYouTubePreview = platform == VideoSourceType.YOUTUBE && !clip.youtubeVideoId.isNullOrBlank()
+    val hasSocialEmbedPreview = platform == VideoSourceType.TIKTOK || platform == VideoSourceType.FACEBOOK
+    val platformAccent = when (platform) {
+        VideoSourceType.TIKTOK -> Color(0xFF25F4EE)
+        VideoSourceType.FACEBOOK -> Color(0xFF60A5FA)
+        else -> SparkCoral
+    }
+    val platformButtonTextColor = if (platform == VideoSourceType.YOUTUBE) Color(0xFF1A0009) else Color(0xFF07070B)
+    val ytController = rememberYouTubePlayerController()
+    var ytError by remember(clip.id) { mutableStateOf<String?>(null) }
+    var isPlaying by remember(clip.id) { mutableStateOf(false) }
     var playheadSeconds by remember { mutableFloatStateOf(startSeconds.toFloat()) }
     var playbackError by remember { mutableStateOf<String?>(null) }
+    var showPreviewNotice by remember(clip.id) { mutableStateOf(true) }
+    var isFullscreenPreview by remember(clip.id) { mutableStateOf(false) }
+    var showDownloadConfirmDialog by remember(clip.id) { mutableStateOf(false) }
+
+    val attachVideoLauncher = rememberLauncherForActivityResult(
+        contract = ActivityResultContracts.PickVisualMedia()
+    ) { uri ->
+        if (uri != null) {
+            try {
+                context.contentResolver.takePersistableUriPermission(
+                    uri,
+                    Intent.FLAG_GRANT_READ_URI_PERMISSION
+                )
+            } catch (_: Exception) {
+            }
+            onAttachLocalVideo(clip.id, uri)
+        }
+    }
 
     // ExoPlayer for local video playback clipped to [startSeconds, endSeconds]
     val exoPlayer = remember(clip.id, isLocal) {
@@ -352,7 +402,57 @@ fun ClipEditorScreen(
                 ),
                 verticalArrangement = Arrangement.spacedBy(16.dp)
             ) {
-                // Live Video / Thumbnail Frame Preview with Caption Overlay
+                // Dismissible guidance banner with OK button
+                item {
+                    AnimatedVisibility(visible = showPreviewNotice) {
+                        Surface(
+                            shape = RoundedCornerShape(16.dp),
+                            color = ElectricViolet.copy(alpha = 0.16f),
+                            border = BorderStroke(1.dp, ElectricViolet.copy(alpha = 0.45f)),
+                            modifier = Modifier.fillMaxWidth()
+                        ) {
+                            Row(
+                                modifier = Modifier
+                                    .fillMaxWidth()
+                                    .padding(start = 14.dp, end = 8.dp, top = 10.dp, bottom = 10.dp),
+                                verticalAlignment = Alignment.CenterVertically,
+                                horizontalArrangement = Arrangement.spacedBy(10.dp)
+                            ) {
+                                Icon(
+                                    imageVector = Icons.Filled.Info,
+                                    contentDescription = null,
+                                    tint = NeonMint,
+                                    modifier = Modifier.size(20.dp)
+                                )
+                                Text(
+                                    text = if (isLocal) {
+                                        "Preview your clip (tap Fullscreen anytime), then tap Export to download the MP4 to your phone."
+                                    } else {
+                                        "Watch the official ${platform.displayName} preview inside the app. To download a real MP4 clip, attach your own video file — or save the highlight plan."
+                                    },
+                                    style = MaterialTheme.typography.bodySmall.copy(
+                                        color = MaterialTheme.colorScheme.onSurface
+                                    ),
+                                    modifier = Modifier.weight(1f)
+                                )
+                                TextButton(
+                                    onClick = { showPreviewNotice = false },
+                                    modifier = Modifier
+                                        .height(48.dp)
+                                        .testTag("dismiss_preview_notice_button")
+                                ) {
+                                    Text(
+                                        text = "OK",
+                                        color = NeonMint,
+                                        fontWeight = FontWeight.Bold
+                                    )
+                                }
+                            }
+                        }
+                    }
+                }
+
+                // Live Video / Embed Frame Preview (zero app text overlaid on the video frame)
                 item {
                     Surface(
                         shape = RoundedCornerShape(22.dp),
@@ -366,92 +466,156 @@ fun ClipEditorScreen(
                             horizontalAlignment = Alignment.CenterHorizontally,
                             verticalArrangement = Arrangement.spacedBy(12.dp)
                         ) {
-                            Box(
-                                modifier = Modifier
-                                    .fillMaxWidth()
-                                    .height(276.dp),
-                                contentAlignment = Alignment.Center
+                            // Keep badges cleanly above the video so zero text overlaps the video frame.
+                            Row(
+                                modifier = Modifier.fillMaxWidth(),
+                                horizontalArrangement = Arrangement.SpaceBetween,
+                                verticalAlignment = Alignment.CenterVertically
                             ) {
-                                Box(
-                                    modifier = Modifier
-                                        .aspectRatio(
-                                            ratio = aspectRatio.ratio,
-                                            matchHeightConstraintsFirst = aspectRatio != ClipAspectRatio.LANDSCAPE_16_9
+                                SourceBadge(sourceType = clip.sourceType)
+                                ScoreBadge(score = clip.highlightScore)
+                            }
+
+                            if (!isFullscreenPreview) {
+                                if (hasYouTubePreview && ytError == null && clip.youtubeVideoId != null) {
+                                    Box(
+                                        modifier = Modifier
+                                            .fillMaxWidth()
+                                            .aspectRatio(16f / 9f)
+                                            .clip(RoundedCornerShape(16.dp))
+                                            .background(Color.Black)
+                                            .border(
+                                                1.dp,
+                                                ElectricViolet.copy(alpha = 0.55f),
+                                                RoundedCornerShape(16.dp)
+                                            )
+                                    ) {
+                                        YouTubeClipPlayer(
+                                            videoId = clip.youtubeVideoId,
+                                            startSeconds = startSeconds,
+                                            endSeconds = endSeconds,
+                                            controller = ytController,
+                                            onPlayingChanged = { playing -> isPlaying = playing },
+                                            onError = { err -> ytError = err },
+                                            modifier = Modifier
+                                                .fillMaxSize()
+                                                .testTag("youtube_inline_player")
                                         )
-                                        .clip(RoundedCornerShape(16.dp))
-                                        .background(StudioSurfaceElevated)
-                                        .border(
-                                            1.dp,
-                                            ElectricViolet.copy(alpha = 0.55f),
-                                            RoundedCornerShape(16.dp)
-                                        )
-                                ) {
-                                    if (isLocal && exoPlayer != null && playbackError == null) {
-                                        val desiredResizeMode = if (fitMode == ScreenFitMode.FILL_CROP) {
-                                            AspectRatioFrameLayout.RESIZE_MODE_ZOOM
-                                        } else {
-                                            AspectRatioFrameLayout.RESIZE_MODE_FIT
-                                        }
-                                        AndroidView(
-                                            factory = { ctx ->
-                                                PlayerView(ctx).apply {
-                                                    player = exoPlayer
-                                                    useController = false
-                                                    resizeMode = desiredResizeMode
-                                                }
-                                            },
-                                            update = { view ->
-                                                if (view.resizeMode != desiredResizeMode) {
-                                                    view.resizeMode = desiredResizeMode
-                                                }
-                                            },
-                                            modifier = Modifier.fillMaxSize()
-                                        )
-                                    } else {
-                                        val model: Any? = clip.thumbnailPath?.let { path ->
-                                            if (path.startsWith("http")) path else File(path).takeIf { it.exists() }
-                                        }
-                                        if (model != null) {
-                                            AsyncImage(
-                                                model = model,
-                                                contentDescription = title,
-                                                contentScale = if (fitMode == ScreenFitMode.FILL_CROP) {
-                                                    ContentScale.Crop
-                                                } else {
-                                                    ContentScale.Fit
-                                                },
-                                                modifier = Modifier.fillMaxSize()
+                                    }
+                                } else if (hasSocialEmbedPreview) {
+                                    val embedRatio = if (platform == VideoSourceType.TIKTOK) 9f / 14f else 16f / 9f
+                                    Box(
+                                        modifier = Modifier
+                                            .fillMaxWidth()
+                                            .height(if (platform == VideoSourceType.TIKTOK) 380.dp else 240.dp),
+                                        contentAlignment = Alignment.Center
+                                    ) {
+                                        Box(
+                                            modifier = Modifier
+                                                .aspectRatio(
+                                                    ratio = embedRatio,
+                                                    matchHeightConstraintsFirst = platform == VideoSourceType.TIKTOK
+                                                )
+                                                .clip(RoundedCornerShape(16.dp))
+                                                .background(Color.Black)
+                                                .border(
+                                                    1.dp,
+                                                    platformAccent.copy(alpha = 0.55f),
+                                                    RoundedCornerShape(16.dp)
+                                                )
+                                        ) {
+                                            SocialEmbedPlayer(
+                                                sourceType = platform,
+                                                canonicalUrl = clip.sourceUriOrUrl,
+                                                videoId = clip.youtubeVideoId,
+                                                modifier = Modifier
+                                                    .fillMaxSize()
+                                                    .testTag("social_inline_player")
                                             )
                                         }
                                     }
-
-                                    // Top meta badges
-                                    Row(
+                                } else {
+                                    Box(
                                         modifier = Modifier
                                             .fillMaxWidth()
-                                            .padding(8.dp),
-                                        horizontalArrangement = Arrangement.SpaceBetween,
-                                        verticalAlignment = Alignment.CenterVertically
+                                            .height(276.dp),
+                                        contentAlignment = Alignment.Center
                                     ) {
-                                        SourceBadge(sourceType = clip.sourceType)
-                                        ScoreBadge(score = clip.highlightScore)
+                                        Box(
+                                            modifier = Modifier
+                                                .aspectRatio(
+                                                    ratio = aspectRatio.ratio,
+                                                    matchHeightConstraintsFirst = aspectRatio != ClipAspectRatio.LANDSCAPE_16_9
+                                                )
+                                                .clip(RoundedCornerShape(16.dp))
+                                                .background(StudioSurfaceElevated)
+                                                .border(
+                                                    1.dp,
+                                                    ElectricViolet.copy(alpha = 0.55f),
+                                                    RoundedCornerShape(16.dp)
+                                                )
+                                        ) {
+                                            if (isLocal && exoPlayer != null && playbackError == null) {
+                                                val desiredResizeMode = if (fitMode == ScreenFitMode.FILL_CROP) {
+                                                    AspectRatioFrameLayout.RESIZE_MODE_ZOOM
+                                                } else {
+                                                    AspectRatioFrameLayout.RESIZE_MODE_FIT
+                                                }
+                                                AndroidView(
+                                                    factory = { ctx ->
+                                                        PlayerView(ctx).apply {
+                                                            player = exoPlayer
+                                                            useController = false
+                                                            resizeMode = desiredResizeMode
+                                                        }
+                                                    },
+                                                    update = { view ->
+                                                        if (view.resizeMode != desiredResizeMode) {
+                                                            view.resizeMode = desiredResizeMode
+                                                        }
+                                                    },
+                                                    modifier = Modifier.fillMaxSize()
+                                                )
+                                            } else {
+                                                val model: Any? = clip.thumbnailPath?.let { path ->
+                                                    if (path.startsWith("http")) path else File(path).takeIf { it.exists() }
+                                                }
+                                                if (model != null) {
+                                                    AsyncImage(
+                                                        model = model,
+                                                        contentDescription = title,
+                                                        contentScale = if (fitMode == ScreenFitMode.FILL_CROP) {
+                                                            ContentScale.Crop
+                                                        } else {
+                                                            ContentScale.Fit
+                                                        },
+                                                        modifier = Modifier.fillMaxSize()
+                                                    )
+                                                }
+                                            }
+                                        }
                                     }
-
-                                    // Live Caption Hook Overlay
-                                    CaptionOverlayPreview(
-                                        hookText = captionHook,
-                                        style = captionStyle,
-                                        modifier = Modifier
-                                            .align(Alignment.BottomCenter)
-                                            .padding(horizontal = 10.dp, vertical = 14.dp)
+                                }
+                            } else {
+                                Box(
+                                    modifier = Modifier
+                                        .fillMaxWidth()
+                                        .height(160.dp)
+                                        .clip(RoundedCornerShape(16.dp))
+                                        .background(Color.Black),
+                                    contentAlignment = Alignment.Center
+                                ) {
+                                    Text(
+                                        text = "Playing in Fullscreen",
+                                        style = MaterialTheme.typography.bodyMedium.copy(color = NeonMint)
                                     )
                                 }
                             }
 
-                            // Playback + Active Quality Badge Row
+                            // Playback + Fullscreen + External Open + Quality Row
                             Row(
                                 modifier = Modifier.fillMaxWidth(),
-                                horizontalArrangement = Arrangement.SpaceBetween,
+                                horizontalArrangement = Arrangement.spacedBy(8.dp),
                                 verticalAlignment = Alignment.CenterVertically
                             ) {
                                 if (isLocal && exoPlayer != null && playbackError == null) {
@@ -461,7 +625,7 @@ fun ClipEditorScreen(
                                         },
                                         shape = CircleShape,
                                         colors = ButtonDefaults.buttonColors(containerColor = NeonMint),
-                                        contentPadding = PaddingValues(horizontal = 16.dp, vertical = 8.dp),
+                                        contentPadding = PaddingValues(horizontal = 14.dp, vertical = 8.dp),
                                         modifier = Modifier
                                             .height(48.dp)
                                             .testTag("editor_play_pause_button")
@@ -472,40 +636,101 @@ fun ClipEditorScreen(
                                             tint = Color(0xFF0B0B10),
                                             modifier = Modifier.size(20.dp)
                                         )
-                                        Spacer(Modifier.width(6.dp))
+                                        Spacer(Modifier.width(4.dp))
                                         Text(
-                                            text = if (isPlaying) "Pause" else "Preview",
+                                            text = if (isPlaying) "Pause" else "Play",
                                             color = Color(0xFF0B0B10),
-                                            fontWeight = FontWeight.Bold
+                                            fontWeight = FontWeight.Bold,
+                                            maxLines = 1,
+                                            softWrap = false
                                         )
                                     }
-                                } else if (!isLocal && clip.youtubeVideoId != null) {
+                                } else if (hasYouTubePreview && ytError == null) {
                                     Button(
                                         onClick = {
-                                            val url = YouTubeUtils.timestampUrl(clip.youtubeVideoId, startSeconds)
+                                            if (isPlaying) ytController.pause() else ytController.play()
+                                        },
+                                        shape = CircleShape,
+                                        colors = ButtonDefaults.buttonColors(containerColor = NeonMint),
+                                        contentPadding = PaddingValues(horizontal = 12.dp, vertical = 8.dp),
+                                        modifier = Modifier
+                                            .height(48.dp)
+                                            .testTag("editor_play_pause_button")
+                                    ) {
+                                        Icon(
+                                            imageVector = if (isPlaying) Icons.Filled.Pause else Icons.Filled.PlayArrow,
+                                            contentDescription = stringResource(R.string.cd_play_pause),
+                                            tint = Color(0xFF0B0B10),
+                                            modifier = Modifier.size(20.dp)
+                                        )
+                                        Spacer(Modifier.width(4.dp))
+                                        Text(
+                                            text = if (isPlaying) "Pause" else "Play",
+                                            color = Color(0xFF0B0B10),
+                                            fontWeight = FontWeight.Bold,
+                                            maxLines = 1,
+                                            softWrap = false
+                                        )
+                                    }
+                                }
+
+                                if (!isLocal) {
+                                    Button(
+                                        onClick = {
+                                            ytController.pause()
+                                            val url = SocialLinkUtils.openExternalUrl(
+                                                sourceType = platform,
+                                                sourceUriOrUrl = clip.sourceUriOrUrl,
+                                                videoId = clip.youtubeVideoId,
+                                                startSeconds = startSeconds
+                                            )
                                             try {
                                                 context.startActivity(Intent(Intent.ACTION_VIEW, Uri.parse(url)))
                                             } catch (_: ActivityNotFoundException) {
-                                                Toast.makeText(context, "No browser or YouTube app found to open this link.", Toast.LENGTH_SHORT).show()
+                                                Toast.makeText(context, "No browser or ${platform.displayName} app found.", Toast.LENGTH_SHORT).show()
                                             }
                                         },
                                         shape = RoundedCornerShape(12.dp),
-                                        colors = ButtonDefaults.buttonColors(containerColor = SparkCoral),
+                                        colors = ButtonDefaults.buttonColors(containerColor = platformAccent),
+                                        contentPadding = PaddingValues(horizontal = 12.dp, vertical = 8.dp),
                                         modifier = Modifier
                                             .height(48.dp)
-                                            .testTag("open_youtube_timestamp_button")
+                                            .testTag("open_external_video_button")
                                     ) {
                                         Icon(
                                             imageVector = Icons.AutoMirrored.Filled.OpenInNew,
                                             contentDescription = null,
-                                            tint = Color(0xFF1A0009),
+                                            tint = platformButtonTextColor,
                                             modifier = Modifier.size(16.dp)
                                         )
-                                        Spacer(Modifier.width(6.dp))
+                                        Spacer(Modifier.width(4.dp))
                                         Text(
-                                            text = "YouTube ${formatTimecode(startSeconds)}",
-                                            color = Color(0xFF1A0009),
-                                            fontWeight = FontWeight.Bold
+                                            text = platform.displayName,
+                                            color = platformButtonTextColor,
+                                            fontWeight = FontWeight.Bold,
+                                            maxLines = 1,
+                                            softWrap = false
+                                        )
+                                    }
+                                }
+
+                                Spacer(Modifier.weight(1f))
+
+                                if ((isLocal && exoPlayer != null && playbackError == null) ||
+                                    (hasYouTubePreview && ytError == null) ||
+                                    hasSocialEmbedPreview
+                                ) {
+                                    IconButton(
+                                        onClick = {
+                                            ytController.pause()
+                                            isFullscreenPreview = true
+                                        },
+                                        modifier = Modifier.testTag("fullscreen_preview_button")
+                                    ) {
+                                        Icon(
+                                            imageVector = Icons.Filled.Fullscreen,
+                                            contentDescription = "Fullscreen preview",
+                                            tint = Color.White
                                         )
                                     }
                                 }
@@ -516,7 +741,13 @@ fun ClipEditorScreen(
                                     border = BorderStroke(1.dp, ElectricViolet.copy(alpha = 0.55f))
                                 ) {
                                     Text(
-                                        text = "${exportQuality.shortLabel} • ${exportWidthPx}×${exportHeightPx}",
+                                        text = if (!isLocal) {
+                                            exportQuality.shortLabel
+                                        } else {
+                                            "${exportQuality.shortLabel} • ${exportWidthPx}×${exportHeightPx}"
+                                        },
+                                        maxLines = 1,
+                                        softWrap = false,
                                         style = TimecodeTextStyle.copy(
                                             color = Color.White,
                                             fontWeight = FontWeight.Bold,
@@ -582,17 +813,59 @@ fun ClipEditorScreen(
                             }
 
                             if (playbackError != null) {
-                                Text(
-                                    text = playbackError.orEmpty(),
-                                    style = MaterialTheme.typography.bodySmall.copy(color = SparkCoral)
-                                )
-                            } else if (!isLocal) {
-                                Text(
-                                    text = stringResource(R.string.editor_youtube_preview_note),
-                                    style = MaterialTheme.typography.bodySmall.copy(
-                                        color = MaterialTheme.colorScheme.onSurfaceVariant
+                                Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                                    Text(
+                                        text = playbackError.orEmpty(),
+                                        style = MaterialTheme.typography.bodySmall.copy(color = SparkCoral)
                                     )
-                                )
+                                    OutlinedButton(
+                                        onClick = {
+                                            attachVideoLauncher.launch(
+                                                PickVisualMediaRequest(ActivityResultContracts.PickVisualMedia.VideoOnly)
+                                            )
+                                        },
+                                        shape = RoundedCornerShape(12.dp),
+                                        modifier = Modifier
+                                            .fillMaxWidth()
+                                            .height(48.dp)
+                                    ) {
+                                        Icon(Icons.Filled.UploadFile, contentDescription = null, modifier = Modifier.size(18.dp))
+                                        Spacer(Modifier.width(8.dp))
+                                        Text("Re-Attach Video File")
+                                    }
+                                }
+                            } else if (!isLocal) {
+                                Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                                    if (ytError != null) {
+                                        Text(
+                                            text = ytError.orEmpty(),
+                                            style = MaterialTheme.typography.bodySmall.copy(color = SparkCoral)
+                                        )
+                                    }
+                                    Text(
+                                        text = "${platform.displayName} streams cannot be recorded or ripped inside the app. Play your preview above, save the highlight plan, or attach your video file below to export a real 4K MP4 clip.",
+                                        style = MaterialTheme.typography.bodySmall.copy(
+                                            color = MaterialTheme.colorScheme.onSurfaceVariant
+                                        )
+                                    )
+                                    OutlinedButton(
+                                        onClick = {
+                                            ytController.pause()
+                                            attachVideoLauncher.launch(
+                                                PickVisualMediaRequest(ActivityResultContracts.PickVisualMedia.VideoOnly)
+                                            )
+                                        },
+                                        shape = RoundedCornerShape(12.dp),
+                                        modifier = Modifier
+                                            .fillMaxWidth()
+                                            .height(48.dp)
+                                            .testTag("attach_video_button")
+                                    ) {
+                                        Icon(Icons.Filled.UploadFile, contentDescription = null, tint = NeonMint, modifier = Modifier.size(18.dp))
+                                        Spacer(Modifier.width(8.dp))
+                                        Text("Attach Video File to Export MP4", color = NeonMint)
+                                    }
+                                }
                             }
                         }
                     }
@@ -825,9 +1098,16 @@ fun ClipEditorScreen(
                                             appendLine(captionHook)
                                             appendLine()
                                             appendLine(captionText)
-                                            if (clip.youtubeVideoId != null) {
+                                            if (!isLocal) {
                                                 appendLine()
-                                                append(YouTubeUtils.timestampUrl(clip.youtubeVideoId, startSeconds))
+                                                append(
+                                                    SocialLinkUtils.openExternalUrl(
+                                                        sourceType = platform,
+                                                        sourceUriOrUrl = clip.sourceUriOrUrl,
+                                                        videoId = clip.youtubeVideoId,
+                                                        startSeconds = startSeconds
+                                                    )
+                                                )
                                             }
                                         }.trim()
                                         val shareIntent = Intent(Intent.ACTION_SEND).apply {
@@ -905,7 +1185,7 @@ fun ClipEditorScreen(
                                         )
                                     }
                                     is ExportState.Done -> {
-                                        Column(verticalArrangement = Arrangement.spacedBy(4.dp)) {
+                                        Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
                                             Row(
                                                 verticalAlignment = Alignment.CenterVertically,
                                                 horizontalArrangement = Arrangement.spacedBy(8.dp)
@@ -923,6 +1203,56 @@ fun ClipEditorScreen(
                                                         color = MaterialTheme.colorScheme.onSurfaceVariant
                                                     )
                                                 )
+                                            }
+                                            Row(
+                                                modifier = Modifier.fillMaxWidth(),
+                                                horizontalArrangement = Arrangement.spacedBy(8.dp)
+                                            ) {
+                                                OutlinedButton(
+                                                    onClick = {
+                                                        val mime = if (exportState.isVideo) "video/mp4" else "text/plain"
+                                                        val viewIntent = Intent(Intent.ACTION_VIEW).apply {
+                                                            setDataAndType(Uri.parse(exportState.outputUri), mime)
+                                                            addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION)
+                                                        }
+                                                        try {
+                                                            context.startActivity(viewIntent)
+                                                        } catch (_: ActivityNotFoundException) {
+                                                            Toast.makeText(context, "Open your Gallery or Files app to view this file.", Toast.LENGTH_SHORT).show()
+                                                        }
+                                                    },
+                                                    shape = RoundedCornerShape(10.dp),
+                                                    modifier = Modifier
+                                                        .weight(1f)
+                                                        .height(48.dp)
+                                                ) {
+                                                    Icon(Icons.Filled.PlayArrow, contentDescription = null, modifier = Modifier.size(16.dp))
+                                                    Spacer(Modifier.width(6.dp))
+                                                    Text(if (exportState.isVideo) "Play Video" else "Open File")
+                                                }
+                                                OutlinedButton(
+                                                    onClick = {
+                                                        val mime = if (exportState.isVideo) "video/mp4" else "text/plain"
+                                                        val shareIntent = Intent(Intent.ACTION_SEND).apply {
+                                                            type = mime
+                                                            putExtra(Intent.EXTRA_STREAM, Uri.parse(exportState.outputUri))
+                                                            addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION)
+                                                        }
+                                                        try {
+                                                            context.startActivity(Intent.createChooser(shareIntent, "Share Exported Clip"))
+                                                        } catch (_: ActivityNotFoundException) {
+                                                            Toast.makeText(context, "No app available to share this file.", Toast.LENGTH_SHORT).show()
+                                                        }
+                                                    },
+                                                    shape = RoundedCornerShape(10.dp),
+                                                    modifier = Modifier
+                                                        .weight(1f)
+                                                        .height(48.dp)
+                                                ) {
+                                                    Icon(Icons.Filled.Share, contentDescription = null, modifier = Modifier.size(16.dp))
+                                                    Spacer(Modifier.width(6.dp))
+                                                    Text("Share")
+                                                }
                                             }
                                         }
                                     }
@@ -973,28 +1303,7 @@ fun ClipEditorScreen(
 
                         if (isLocal) {
                             Button(
-                                onClick = {
-                                    onSaveEdits(
-                                        clip,
-                                        title,
-                                        startSeconds,
-                                        endSeconds,
-                                        captionHook,
-                                        captionText,
-                                        captionStyle,
-                                        aspectRatio,
-                                        fitMode,
-                                        exportQuality
-                                    )
-                                    onExportClip(
-                                        clip,
-                                        startSeconds,
-                                        endSeconds,
-                                        aspectRatio,
-                                        fitMode,
-                                        exportQuality
-                                    )
-                                },
+                                onClick = { showDownloadConfirmDialog = true },
                                 enabled = exportState !is ExportState.Exporting,
                                 shape = RoundedCornerShape(14.dp),
                                 colors = ButtonDefaults.buttonColors(containerColor = Color.Transparent),
@@ -1025,32 +1334,26 @@ fun ClipEditorScreen(
                                     )
                                 }
                             }
-                        } else if (clip.youtubeVideoId != null) {
+                        } else {
                             Button(
-                                onClick = {
-                                    val url = YouTubeUtils.timestampUrl(clip.youtubeVideoId, startSeconds)
-                                    try {
-                                        context.startActivity(Intent(Intent.ACTION_VIEW, Uri.parse(url)))
-                                    } catch (_: ActivityNotFoundException) {
-                                        Toast.makeText(context, "No browser or YouTube app found to open this link.", Toast.LENGTH_SHORT).show()
-                                    }
-                                },
+                                onClick = { showDownloadConfirmDialog = true },
                                 shape = RoundedCornerShape(14.dp),
-                                colors = ButtonDefaults.buttonColors(containerColor = SparkCoral),
+                                colors = ButtonDefaults.buttonColors(containerColor = platformAccent),
                                 modifier = Modifier
                                     .weight(1.25f)
                                     .height(54.dp)
+                                    .testTag("download_youtube_plan_button")
                             ) {
                                 Icon(
-                                    imageVector = Icons.AutoMirrored.Filled.OpenInNew,
+                                    imageVector = Icons.Filled.Download,
                                     contentDescription = null,
-                                    tint = Color(0xFF1A0009),
+                                    tint = platformButtonTextColor,
                                     modifier = Modifier.size(18.dp)
                                 )
                                 Spacer(Modifier.width(8.dp))
                                 Text(
-                                    text = "Open Clip",
-                                    color = Color(0xFF1A0009),
+                                    text = "Save Plan",
+                                    color = platformButtonTextColor,
                                     fontWeight = FontWeight.ExtraBold
                                 )
                             }
@@ -1059,6 +1362,221 @@ fun ClipEditorScreen(
                 }
             }
         }
+    }
+
+    // Fullscreen preview dialog (clean video playback with zero recording and zero overlays over the video)
+    if (isFullscreenPreview) {
+        val fsYtController = rememberYouTubePlayerController()
+        Dialog(
+            onDismissRequest = { isFullscreenPreview = false },
+            properties = DialogProperties(
+                usePlatformDefaultWidth = false,
+                decorFitsSystemWindows = false
+            )
+        ) {
+            Column(
+                modifier = Modifier
+                    .fillMaxSize()
+                    .background(Color.Black)
+                    .statusBarsPadding()
+                    .navigationBarsPadding()
+            ) {
+                Row(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .padding(horizontal = 12.dp, vertical = 8.dp),
+                    horizontalArrangement = Arrangement.SpaceBetween,
+                    verticalAlignment = Alignment.CenterVertically
+                ) {
+                    SourceBadge(sourceType = clip.sourceType)
+                    IconButton(
+                        onClick = {
+                            fsYtController.pause()
+                            isFullscreenPreview = false
+                        },
+                        modifier = Modifier.testTag("close_fullscreen_button")
+                    ) {
+                        Icon(
+                            imageVector = Icons.Filled.Close,
+                            contentDescription = "Close fullscreen",
+                            tint = Color.White
+                        )
+                    }
+                }
+
+                Box(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .weight(1f)
+                        .background(Color.Black),
+                    contentAlignment = Alignment.Center
+                ) {
+                    when {
+                        isLocal && exoPlayer != null && playbackError == null -> {
+                            val desiredResizeMode = if (fitMode == ScreenFitMode.FILL_CROP) {
+                                AspectRatioFrameLayout.RESIZE_MODE_ZOOM
+                            } else {
+                                AspectRatioFrameLayout.RESIZE_MODE_FIT
+                            }
+                            AndroidView(
+                                factory = { ctx ->
+                                    PlayerView(ctx).apply {
+                                        player = exoPlayer
+                                        useController = true
+                                        resizeMode = desiredResizeMode
+                                    }
+                                },
+                                update = { view ->
+                                    if (view.resizeMode != desiredResizeMode) {
+                                        view.resizeMode = desiredResizeMode
+                                    }
+                                },
+                                modifier = Modifier.fillMaxSize()
+                            )
+                        }
+                        hasYouTubePreview && ytError == null && clip.youtubeVideoId != null -> {
+                            YouTubeClipPlayer(
+                                videoId = clip.youtubeVideoId,
+                                startSeconds = startSeconds,
+                                endSeconds = endSeconds,
+                                controller = fsYtController,
+                                onPlayingChanged = {},
+                                onError = { err -> ytError = err },
+                                modifier = Modifier.fillMaxSize()
+                            )
+                        }
+                        hasSocialEmbedPreview -> {
+                            SocialEmbedPlayer(
+                                sourceType = platform,
+                                canonicalUrl = clip.sourceUriOrUrl,
+                                videoId = clip.youtubeVideoId,
+                                modifier = Modifier.fillMaxSize()
+                            )
+                        }
+                    }
+                }
+
+                Row(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .padding(horizontal = 16.dp, vertical = 12.dp),
+                    horizontalArrangement = Arrangement.spacedBy(12.dp)
+                ) {
+                    OutlinedButton(
+                        onClick = {
+                            fsYtController.pause()
+                            isFullscreenPreview = false
+                        },
+                        shape = RoundedCornerShape(14.dp),
+                        modifier = Modifier
+                            .weight(1f)
+                            .height(50.dp)
+                    ) {
+                        Text("Back", color = Color.White)
+                    }
+                    Button(
+                        onClick = {
+                            fsYtController.pause()
+                            exoPlayer?.pause()
+                            isFullscreenPreview = false
+                            showDownloadConfirmDialog = true
+                        },
+                        shape = RoundedCornerShape(14.dp),
+                        colors = ButtonDefaults.buttonColors(containerColor = NeonMint),
+                        modifier = Modifier
+                            .weight(1f)
+                            .height(50.dp)
+                            .testTag("finish_fullscreen_button")
+                    ) {
+                        Text("Finish", color = Color(0xFF0B0B10), fontWeight = FontWeight.Bold)
+                    }
+                }
+            }
+        }
+    }
+
+    // Download / Save or Cancel (returns to Results/Library page)
+    if (showDownloadConfirmDialog) {
+        AlertDialog(
+            onDismissRequest = { showDownloadConfirmDialog = false },
+            containerColor = StudioSurfaceElevated,
+            title = {
+                Text(
+                    text = if (isLocal) "Download MP4 Clip?" else "Save Highlight Plan?",
+                    style = MaterialTheme.typography.titleLarge
+                )
+            },
+            text = {
+                Text(
+                    text = if (isLocal) {
+                        "Export this trimmed ${exportQuality.shortLabel} clip to Movies/ClipForge on your phone, or cancel to go back to your results."
+                    } else {
+                        "Save this ${platform.displayName} highlight plan (.txt with timestamps, hook, and caption) to Downloads/ClipForge. To export a real MP4 clip, attach your own video file in the editor. Tap Cancel to return to your results."
+                    },
+                    style = MaterialTheme.typography.bodyMedium.copy(
+                        color = MaterialTheme.colorScheme.onSurfaceVariant
+                    )
+                )
+            },
+            confirmButton = {
+                Button(
+                    onClick = {
+                        showDownloadConfirmDialog = false
+                        if (isLocal) {
+                            onSaveEdits(
+                                clip,
+                                title,
+                                startSeconds,
+                                endSeconds,
+                                captionHook,
+                                captionText,
+                                captionStyle,
+                                aspectRatio,
+                                fitMode,
+                                exportQuality
+                            )
+                            onExportClip(
+                                clip,
+                                startSeconds,
+                                endSeconds,
+                                aspectRatio,
+                                fitMode,
+                                exportQuality
+                            )
+                        } else {
+                            onExportYouTubePlan(
+                                clip,
+                                startSeconds,
+                                endSeconds,
+                                captionHook,
+                                captionText
+                            )
+                        }
+                    },
+                    colors = ButtonDefaults.buttonColors(containerColor = NeonMint),
+                    modifier = Modifier.testTag("confirm_download_dialog_button")
+                ) {
+                    Text(
+                        text = if (isLocal) "Download" else "Save Plan",
+                        color = Color(0xFF0B0B10),
+                        fontWeight = FontWeight.Bold
+                    )
+                }
+            },
+            dismissButton = {
+                TextButton(
+                    onClick = {
+                        showDownloadConfirmDialog = false
+                        ytController.pause()
+                        exoPlayer?.pause()
+                        onBack()
+                    },
+                    modifier = Modifier.testTag("cancel_download_dialog_button")
+                ) {
+                    Text("Cancel", color = SparkCoral)
+                }
+            }
+        )
     }
 }
 

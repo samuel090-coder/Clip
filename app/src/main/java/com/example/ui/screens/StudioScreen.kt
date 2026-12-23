@@ -412,32 +412,62 @@ private fun SourceModeToggle(
         color = StudioSurface,
         border = BorderStroke(1.dp, MaterialTheme.colorScheme.outlineVariant)
     ) {
-        Row(
+        Column(
             modifier = Modifier
                 .fillMaxWidth()
                 .padding(5.dp),
-            horizontalArrangement = Arrangement.spacedBy(6.dp)
+            verticalArrangement = Arrangement.spacedBy(6.dp)
         ) {
-            SourceTabPill(
-                label = stringResource(R.string.studio_source_local),
-                icon = Icons.Filled.UploadFile,
-                selected = selected == VideoSourceType.LOCAL,
-                accent = NeonMint,
-                onClick = { onSelect(VideoSourceType.LOCAL) },
-                modifier = Modifier
-                    .weight(1f)
-                    .testTag("source_tab_local")
-            )
-            SourceTabPill(
-                label = stringResource(R.string.studio_source_youtube),
-                icon = Icons.Filled.Link,
-                selected = selected == VideoSourceType.YOUTUBE,
-                accent = SparkCoral,
-                onClick = { onSelect(VideoSourceType.YOUTUBE) },
-                modifier = Modifier
-                    .weight(1f)
-                    .testTag("source_tab_youtube")
-            )
+            Row(
+                modifier = Modifier.fillMaxWidth(),
+                horizontalArrangement = Arrangement.spacedBy(6.dp)
+            ) {
+                SourceTabPill(
+                    label = stringResource(R.string.studio_source_local),
+                    icon = Icons.Filled.UploadFile,
+                    selected = selected == VideoSourceType.LOCAL,
+                    accent = NeonMint,
+                    onClick = { onSelect(VideoSourceType.LOCAL) },
+                    modifier = Modifier
+                        .weight(1f)
+                        .testTag("source_tab_local")
+                )
+                SourceTabPill(
+                    label = "YouTube",
+                    icon = Icons.Filled.Link,
+                    selected = selected == VideoSourceType.YOUTUBE,
+                    accent = SparkCoral,
+                    onClick = { onSelect(VideoSourceType.YOUTUBE) },
+                    modifier = Modifier
+                        .weight(1f)
+                        .testTag("source_tab_youtube")
+                )
+            }
+            Row(
+                modifier = Modifier.fillMaxWidth(),
+                horizontalArrangement = Arrangement.spacedBy(6.dp)
+            ) {
+                SourceTabPill(
+                    label = "TikTok",
+                    icon = Icons.Filled.Link,
+                    selected = selected == VideoSourceType.TIKTOK,
+                    accent = Color(0xFF25F4EE),
+                    onClick = { onSelect(VideoSourceType.TIKTOK) },
+                    modifier = Modifier
+                        .weight(1f)
+                        .testTag("source_tab_tiktok")
+                )
+                SourceTabPill(
+                    label = "Facebook",
+                    icon = Icons.Filled.Link,
+                    selected = selected == VideoSourceType.FACEBOOK,
+                    accent = Color(0xFF60A5FA),
+                    onClick = { onSelect(VideoSourceType.FACEBOOK) },
+                    modifier = Modifier
+                        .weight(1f)
+                        .testTag("source_tab_facebook")
+                )
+            }
         }
     }
 }
@@ -669,12 +699,25 @@ private fun YouTubeLinkCard(
     onTitleChanged: (String) -> Unit,
     onDurationChanged: (Int) -> Unit
 ) {
+    val platform = uiState.sourceType.takeIf { it.isLinkSource } ?: VideoSourceType.YOUTUBE
+    val accent = when (platform) {
+        VideoSourceType.TIKTOK -> Color(0xFF25F4EE)
+        VideoSourceType.FACEBOOK -> Color(0xFF60A5FA)
+        else -> SparkCoral
+    }
+    val urlHint = when (platform) {
+        VideoSourceType.TIKTOK -> "https://www.tiktok.com/@user/video/..."
+        VideoSourceType.FACEBOOK -> "https://www.facebook.com/watch/?v=..."
+        else -> stringResource(R.string.youtube_url_hint)
+    }
+    val buttonTextColor = if (platform == VideoSourceType.YOUTUBE) Color(0xFF1A0009) else Color(0xFF07070B)
+
     Surface(
         shape = RoundedCornerShape(22.dp),
         color = StudioSurface,
         border = BorderStroke(
             1.dp,
-            if (uiState.youtubeMetadata != null) SparkCoral.copy(alpha = 0.5f)
+            if (uiState.youtubeMetadata != null) accent.copy(alpha = 0.5f)
             else MaterialTheme.colorScheme.outlineVariant
         )
     ) {
@@ -695,7 +738,7 @@ private fun YouTubeLinkCard(
                 verticalArrangement = Arrangement.spacedBy(12.dp)
             ) {
                 Text(
-                    text = stringResource(R.string.youtube_url_label),
+                    text = "${platform.displayName} Video URL",
                     style = MaterialTheme.typography.titleSmall
                 )
                 Row(
@@ -709,14 +752,16 @@ private fun YouTubeLinkCard(
                         singleLine = true,
                         placeholder = {
                             Text(
-                                text = stringResource(R.string.youtube_url_hint),
+                                text = urlHint,
                                 style = MaterialTheme.typography.bodyMedium.copy(
                                     color = MaterialTheme.colorScheme.onSurfaceVariant
-                                )
+                                ),
+                                maxLines = 1,
+                                overflow = TextOverflow.Ellipsis
                             )
                         },
                         leadingIcon = {
-                            Icon(Icons.Filled.PlayArrow, contentDescription = null, tint = SparkCoral)
+                            Icon(Icons.Filled.PlayArrow, contentDescription = null, tint = accent)
                         },
                         shape = RoundedCornerShape(14.dp),
                         colors = studioTextFieldColors(),
@@ -728,7 +773,7 @@ private fun YouTubeLinkCard(
                         onClick = onFetch,
                         enabled = !uiState.isFetchingYouTube && uiState.youtubeUrlInput.isNotBlank(),
                         shape = RoundedCornerShape(14.dp),
-                        colors = ButtonDefaults.buttonColors(containerColor = SparkCoral),
+                        colors = ButtonDefaults.buttonColors(containerColor = accent),
                         contentPadding = PaddingValues(horizontal = 14.dp),
                         modifier = Modifier
                             .height(54.dp)
@@ -736,14 +781,14 @@ private fun YouTubeLinkCard(
                     ) {
                         if (uiState.isFetchingYouTube) {
                             CircularProgressIndicator(
-                                color = Color.White,
+                                color = buttonTextColor,
                                 strokeWidth = 2.dp,
                                 modifier = Modifier.size(18.dp)
                             )
                         } else {
                             Text(
                                 text = stringResource(R.string.fetch_video_info),
-                                color = Color(0xFF1A0009),
+                                color = buttonTextColor,
                                 fontWeight = FontWeight.Bold
                             )
                         }
@@ -753,7 +798,7 @@ private fun YouTubeLinkCard(
                 AnimatedVisibility(visible = uiState.youtubeError != null) {
                     Text(
                         text = uiState.youtubeError.orEmpty(),
-                        style = MaterialTheme.typography.bodySmall.copy(color = SparkCoral)
+                        style = MaterialTheme.typography.bodySmall.copy(color = accent)
                     )
                 }
 
@@ -844,7 +889,7 @@ private fun YouTubeLinkCard(
                 }
 
                 Text(
-                    text = stringResource(R.string.youtube_notice),
+                    text = "Note: ClipForge plays official ${platform.displayName} previews and uses AI to plan highlights and captions. It does not download or record copyrighted streams — attach your own video file to export MP4 clips.",
                     style = MaterialTheme.typography.bodySmall.copy(
                         color = MaterialTheme.colorScheme.onSurfaceVariant,
                         fontSize = 11.sp

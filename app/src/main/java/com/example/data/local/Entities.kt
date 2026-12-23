@@ -5,9 +5,16 @@ import androidx.room.ForeignKey
 import androidx.room.Index
 import androidx.room.PrimaryKey
 
-enum class VideoSourceType {
-    LOCAL,
-    YOUTUBE
+enum class VideoSourceType(val displayName: String, val isLinkSource: Boolean) {
+    LOCAL("Device", false),
+    YOUTUBE("YouTube", true),
+    TIKTOK("TikTok", true),
+    FACEBOOK("Facebook", true);
+
+    companion object {
+        fun fromStored(value: String): VideoSourceType =
+            entries.firstOrNull { it.name == value } ?: LOCAL
+    }
 }
 
 enum class CaptionStyle(val displayName: String, val shortLabel: String, val description: String) {

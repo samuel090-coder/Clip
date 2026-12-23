@@ -30,6 +30,19 @@ class ClipForgeRepository(private val dao: ClipForgeDao) {
     suspend fun markExported(clipId: Long, exportedUri: String) =
         dao.updateClipExportedUri(clipId, exportedUri)
 
+    suspend fun attachLocalVideoToClip(
+        clipId: Long,
+        sourceUri: String,
+        durationSeconds: Int,
+        thumbnailPath: String?
+    ) = dao.attachLocalVideoToClip(
+        clipId = clipId,
+        sourceType = VideoSourceType.LOCAL.name,
+        sourceUri = sourceUri,
+        durationSeconds = durationSeconds,
+        thumbnailPath = thumbnailPath
+    )
+
     suspend fun deleteProject(projectId: Long) = dao.deleteProject(projectId)
 
     suspend fun deleteClip(clipId: Long) = dao.deleteClip(clipId)

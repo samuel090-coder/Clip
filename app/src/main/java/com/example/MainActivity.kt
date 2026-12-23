@@ -144,11 +144,25 @@ private fun ClipForgeApp(
     val editorMessage by viewModel.editorMessage.collectAsStateWithLifecycle()
 
     val navigateToTab: (String) -> Unit = { route ->
-        if (currentRoute != route) {
-            navController.navigate(route) {
-                popUpTo(Routes.STUDIO) { saveState = true }
-                launchSingleTop = true
-                restoreState = true
+        val activeRoute = navController.currentBackStackEntry?.destination?.route
+        if (activeRoute != route) {
+            if (route == Routes.STUDIO) {
+                val popped = navController.popBackStack(Routes.STUDIO, inclusive = false)
+                if (!popped) {
+                    navController.navigate(Routes.STUDIO) {
+                        popUpTo(0) { inclusive = true }
+                        launchSingleTop = true
+                    }
+                }
+            } else {
+                navController.navigate(route) {
+                    popUpTo(Routes.STUDIO) {
+                        inclusive = false
+                        saveState = false
+                    }
+                    launchSingleTop = true
+                    restoreState = false
+                }
             }
         }
     }
@@ -269,13 +283,22 @@ private fun ClipForgeApp(
                                 viewModel.resetProcessingState()
                                 viewModel.filterByProject(projectId)
                                 navController.navigate(Routes.LIBRARY) {
-                                    popUpTo(Routes.STUDIO) { saveState = false }
+                                    popUpTo(Routes.STUDIO) {
+                                        inclusive = false
+                                        saveState = false
+                                    }
                                     launchSingleTop = true
                                 }
                             },
                             onCancel = {
                                 viewModel.cancelGeneration()
-                                navController.popBackStack()
+                                val popped = navController.popBackStack(Routes.STUDIO, inclusive = false)
+                                if (!popped) {
+                                    navController.navigate(Routes.STUDIO) {
+                                        popUpTo(0) { inclusive = true }
+                                        launchSingleTop = true
+                                    }
+                                }
                             },
                             onRetry = {
                                 viewModel.startHighlightGeneration { }
@@ -333,6 +356,8 @@ private fun ClipForgeApp(
                             onSaveEdits = viewModel::saveClipEdits,
                             onRegenerateCaption = viewModel::regenerateCaption,
                             onExportClip = viewModel::exportLocalClip,
+                            onAttachLocalVideo = viewModel::attachLocalVideoToClip,
+                            onExportYouTubePlan = viewModel::exportYouTubePlan,
                             onClearMessage = viewModel::clearEditorMessage,
                             onResetExportState = viewModel::resetExportState
                         )

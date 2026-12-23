@@ -19,8 +19,9 @@ import com.example.data.local.VideoSourceType
 import com.example.data.media.ClipExporter
 import com.example.data.media.LocalVideoInfo
 import com.example.data.media.SampledKeyframe
+import com.example.data.media.SocialLinkUtils
+import com.example.data.media.SocialVideoMetadata
 import com.example.data.media.VideoMetadataHelper
-import com.example.data.media.YouTubeMetadata
 import com.example.data.media.YouTubeUtils
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Job
@@ -47,6 +48,8 @@ enum class LibraryFilter(val label: String) {
     ALL("All"),
     LOCAL("Device"),
     YOUTUBE("YouTube"),
+    TIKTOK("TikTok"),
+    FACEBOOK("Facebook"),
     TOP_SCORE("Top Score"),
     SAVED("Saved")
 }
@@ -77,7 +80,8 @@ sealed interface ExportState {
         val displayPath: String,
         val outputUri: String,
         val appliedQualityLabel: String,
-        val note: String? = null
+        val note: String? = null,
+        val isVideo: Boolean = true
     ) : ExportState
     data class Error(val message: String) : ExportState
 }
@@ -87,7 +91,7 @@ data class StudioUiState(
     val localVideo: LocalVideoInfo? = null,
     val isInspectingLocalVideo: Boolean = false,
     val youtubeUrlInput: String = "",
-    val youtubeMetadata: YouTubeMetadata? = null,
+    val youtubeMetadata: SocialVideoMetadata? = null,
     val isFetchingYouTube: Boolean = false,
     val youtubeError: String? = null,
     val youtubeManualTitle: String = "",
@@ -168,6 +172,8 @@ class ClipForgeViewModel(application: Application) : AndroidViewModel(applicatio
                 LibraryFilter.ALL -> true
                 LibraryFilter.LOCAL -> clip.sourceType == VideoSourceType.LOCAL.name
                 LibraryFilter.YOUTUBE -> clip.sourceType == VideoSourceType.YOUTUBE.name
+                LibraryFilter.TIKTOK -> clip.sourceType == VideoSourceType.TIKTOK.name
+                LibraryFilter.FACEBOOK -> clip.sourceType == VideoSourceType.FACEBOOK.name
                 LibraryFilter.TOP_SCORE -> clip.highlightScore >= 85
                 LibraryFilter.SAVED -> clip.isFavorite
             }
@@ -199,7 +205,15 @@ class ClipForgeViewModel(application: Application) : AndroidViewModel(applicatio
 
     // Studio Actions
     fun setSourceType(type: VideoSourceType) {
-        _studioState.update { it.copy(sourceType = type, validationError = null, youtubeError = null) }
+        _studioState.update {
+            val keepMeta = it.youtubeMetadata?.sourceType == type
+            it.copy(
+                sourceType = type,
+                youtubeMetadata = if (keepMeta) it.youtubeMetadata else null,
+                validationError = null,
+                youtubeError = null
+            )
+        }
     }
 
     fun onLocalVideoPicked(uri: Uri) {
@@ -232,13 +246,23 @@ class ClipForgeViewModel(application: Application) : AndroidViewModel(applicatio
     }
 
     fun onYouTubeUrlChanged(url: String) {
-        val extractedId = YouTubeUtils.extractVideoId(url)
+        val detected = SocialLinkUtils.detectLinkPlatform(url)
+        val activePlatform = detected ?: _studioState.value.sourceType.takeIf { it.isLinkSource } ?: VideoSourceType.YOUTUBE
+        val extractedId = SocialLinkUtils.extractVideoId(activePlatform, url)
         _studioState.update {
+            val shouldKeepMeta = it.youtubeMetadata != null &&
+                it.youtubeMetadata.sourceType == activePlatform &&
+                it.youtubeMetadata.canonicalUrl == url.trim()
             it.copy(
+                sourceType = if (detected != null) detected else it.sourceType,
                 youtubeUrlInput = url,
                 youtubeError = null,
                 validationError = null,
-                youtubeMetadata = if (it.youtubeMetadata?.videoId == extractedId) it.youtubeMetadata else null
+                youtubeMetadata = if (shouldKeepMeta || (extractedId != null && it.youtubeMetadata?.videoId == extractedId && it.youtubeMetadata.sourceType == activePlatform)) {
+                    it.youtubeMetadata
+                } else {
+                    null
+                }
             )
         }
     }
@@ -252,14 +276,26 @@ class ClipForgeViewModel(application: Application) : AndroidViewModel(applicatio
     }
 
     fun fetchYouTubeInfo() {
-        val url = _studioState.value.youtubeUrlInput.trim()
-        if (!YouTubeUtils.isValidYouTubeUrl(url)) {
-            _studioState.update { it.copy(youtubeError = "Enter a valid YouTube link (watch, youtu.be, shorts, or live).") }
+        val state = _studioState.value
+        val url = state.youtubeUrlInput.trim()
+        val platform = SocialLinkUtils.detectLinkPlatform(url)
+            ?: state.sourceType.takeIf { it.isLinkSource }
+            ?: VideoSourceType.YOUTUBE
+
+        if (!SocialLinkUtils.isValidUrlFor(platform, url)) {
+            val msg = when (platform) {
+                VideoSourceType.YOUTUBE -> "Enter a valid YouTube link (watch, youtu.be, shorts, or live)."
+                VideoSourceType.TIKTOK -> "Enter a valid TikTok video link (tiktok.com or vm.tiktok.com)."
+                VideoSourceType.FACEBOOK -> "Enter a valid Facebook video or Reel link (facebook.com or fb.watch)."
+                VideoSourceType.LOCAL -> "Paste a valid video link first."
+            }
+            _studioState.update { it.copy(youtubeError = msg) }
             return
         }
+
         viewModelScope.launch {
-            _studioState.update { it.copy(isFetchingYouTube = true, youtubeError = null) }
-            val result = YouTubeUtils.fetchMetadata(url)
+            _studioState.update { it.copy(sourceType = platform, isFetchingYouTube = true, youtubeError = null) }
+            val result = SocialLinkUtils.fetchMetadata(platform, url)
             result.onSuccess { meta ->
                 _studioState.update {
                     it.copy(
@@ -270,11 +306,15 @@ class ClipForgeViewModel(application: Application) : AndroidViewModel(applicatio
                     )
                 }
             }.onFailure { err ->
-                Log.w(TAG, "Could not fetch YouTube oEmbed", err)
+                Log.w(TAG, "Could not fetch ${platform.displayName} oEmbed", err)
                 _studioState.update {
                     it.copy(
                         isFetchingYouTube = false,
-                        youtubeError = "Could not fetch title automatically. You can type a title below and continue."
+                        youtubeError = if (platform == VideoSourceType.FACEBOOK) {
+                            err.message ?: "Enter the Facebook video title and length below to continue."
+                        } else {
+                            "Could not fetch title automatically. You can type a title below and continue."
+                        }
                     )
                 }
             }
@@ -312,16 +352,16 @@ class ClipForgeViewModel(application: Application) : AndroidViewModel(applicatio
     fun startHighlightGeneration(onNavigateToProcessing: () -> Unit) {
         val state = _studioState.value
         val hasValidLocal = state.sourceType == VideoSourceType.LOCAL && state.localVideo != null
-        val ytVideoId = YouTubeUtils.extractVideoId(state.youtubeUrlInput)
-        val hasValidYoutube = state.sourceType == VideoSourceType.YOUTUBE && ytVideoId != null
+        val linkPlatform = if (state.sourceType.isLinkSource) state.sourceType else null
+        val hasValidLink = linkPlatform != null && SocialLinkUtils.isValidUrlFor(linkPlatform, state.youtubeUrlInput)
 
-        if (!hasValidLocal && !hasValidYoutube) {
+        if (!hasValidLocal && !hasValidLink) {
             _studioState.update {
                 it.copy(
                     validationError = if (state.sourceType == VideoSourceType.LOCAL) {
                         "Upload a video from your device first."
                     } else {
-                        "Paste a valid YouTube link first."
+                        "Paste a valid ${state.sourceType.displayName} link first."
                     }
                 )
             }
@@ -342,7 +382,7 @@ class ClipForgeViewModel(application: Application) : AndroidViewModel(applicatio
                 val sourceUriOrUrl: String
                 val durationSeconds: Int
                 val baseThumbnailPath: String?
-                val resolvedYoutubeId: String?
+                val resolvedVideoId: String?
 
                 if (sourceType == VideoSourceType.LOCAL && state.localVideo != null) {
                     val lv = state.localVideo
@@ -351,7 +391,7 @@ class ClipForgeViewModel(application: Application) : AndroidViewModel(applicatio
                     sourceUriOrUrl = lv.uri
                     durationSeconds = lv.durationSeconds.coerceAtLeast(15)
                     baseThumbnailPath = lv.thumbnailPath
-                    resolvedYoutubeId = null
+                    resolvedVideoId = null
 
                     _processingState.value = ProcessingState.Running(
                         stepIndex = 0,
@@ -367,26 +407,33 @@ class ClipForgeViewModel(application: Application) : AndroidViewModel(applicatio
                         maxFrames = 6
                     )
                 } else {
-                    val id = ytVideoId!!
-                    resolvedYoutubeId = id
-                    sourceUriOrUrl = YouTubeUtils.canonicalUrl(id)
-                    var fetchedMeta = state.youtubeMetadata
-                    if (fetchedMeta == null) {
+                    val rawUrl = state.youtubeUrlInput.trim()
+                    val extractedId = SocialLinkUtils.extractVideoId(sourceType, rawUrl)
+                    var fetchedMeta = state.youtubeMetadata?.takeIf { it.sourceType == sourceType }
+                    if (fetchedMeta == null && sourceType != VideoSourceType.FACEBOOK) {
                         _processingState.value = ProcessingState.Running(
                             stepIndex = 0,
-                            statusLabel = "Fetching YouTube details",
-                            detailLabel = "Reading title and creator info from YouTube…",
-                            sourceTitle = state.youtubeManualTitle.ifBlank { "YouTube Video" },
+                            statusLabel = "Fetching ${sourceType.displayName} details",
+                            detailLabel = "Reading title and creator info from ${sourceType.displayName}…",
+                            sourceTitle = state.youtubeManualTitle.ifBlank { "${sourceType.displayName} Video" },
                             requestedClipCount = state.clipCount
                         )
-                        fetchedMeta = YouTubeUtils.fetchMetadata(sourceUriOrUrl).getOrNull()
+                        fetchedMeta = SocialLinkUtils.fetchMetadata(sourceType, rawUrl).getOrNull()
                     }
+                    resolvedVideoId = fetchedMeta?.videoId?.takeIf { it.isNotBlank() } ?: extractedId
+                    sourceUriOrUrl = fetchedMeta?.canonicalUrl
+                        ?: SocialLinkUtils.canonicalUrl(sourceType, rawUrl, resolvedVideoId)
                     resolvedTitle = state.youtubeManualTitle.ifBlank {
-                        fetchedMeta?.title ?: "YouTube Video ($id)"
+                        fetchedMeta?.title ?: "${sourceType.displayName} Video"
                     }
                     authorName = fetchedMeta?.authorName
                     durationSeconds = (state.youtubeEstimatedMinutes * 60).coerceAtLeast(60)
-                    baseThumbnailPath = fetchedMeta?.thumbnailUrl ?: YouTubeUtils.thumbnailUrl(id)
+                    baseThumbnailPath = fetchedMeta?.thumbnailUrl
+                        ?: if (sourceType == VideoSourceType.YOUTUBE && resolvedVideoId != null) {
+                            YouTubeUtils.thumbnailUrl(resolvedVideoId)
+                        } else {
+                            null
+                        }
                 }
 
                 _processingState.value = ProcessingState.Running(
@@ -443,7 +490,7 @@ class ClipForgeViewModel(application: Application) : AndroidViewModel(applicatio
                 val project = VideoProjectEntity(
                     sourceType = sourceType.name,
                     sourceUriOrUrl = sourceUriOrUrl,
-                    youtubeVideoId = resolvedYoutubeId,
+                    youtubeVideoId = resolvedVideoId,
                     title = resolvedTitle,
                     authorName = authorName,
                     durationSeconds = durationSeconds,
@@ -460,7 +507,7 @@ class ClipForgeViewModel(application: Application) : AndroidViewModel(applicatio
                             projectId = projectId,
                             sourceType = sourceType.name,
                             sourceUriOrUrl = sourceUriOrUrl,
-                            youtubeVideoId = resolvedYoutubeId,
+                            youtubeVideoId = resolvedVideoId,
                             projectTitle = resolvedTitle,
                             projectDurationSeconds = durationSeconds,
                             title = draft.title,
@@ -631,7 +678,7 @@ class ClipForgeViewModel(application: Application) : AndroidViewModel(applicatio
         quality: ExportQuality
     ) {
         if (clip.sourceType != VideoSourceType.LOCAL.name) {
-            _exportState.value = ExportState.Error("YouTube links can be opened at their exact timestamp on YouTube.")
+            _exportState.value = ExportState.Error("Attach your video file to export a real MP4 clip, or save the highlight plan.")
             return
         }
         val context = getApplication<Application>()
@@ -664,7 +711,8 @@ class ClipForgeViewModel(application: Application) : AndroidViewModel(applicatio
                     displayPath = result.displayPath,
                     outputUri = result.outputUri,
                     appliedQualityLabel = result.appliedQualityLabel,
-                    note = result.note
+                    note = result.note,
+                    isVideo = true
                 )
                 _editorMessage.value = "Saved ${result.appliedQualityLabel} to ${result.displayPath}"
             } catch (e: CancellationException) {
@@ -674,6 +722,71 @@ class ClipForgeViewModel(application: Application) : AndroidViewModel(applicatio
                 Log.e(TAG, "Clip export failed", e)
                 _exportState.value = ExportState.Error(
                     e.localizedMessage ?: "Could not export this video clip."
+                )
+            }
+        }
+    }
+
+    fun attachLocalVideoToClip(clipId: Long, uri: Uri) {
+        val context = getApplication<Application>()
+        viewModelScope.launch {
+            try {
+                val info = VideoMetadataHelper.inspectVideo(context, uri)
+                repository.attachLocalVideoToClip(
+                    clipId = clipId,
+                    sourceUri = info.uri,
+                    durationSeconds = info.durationSeconds.coerceAtLeast(15),
+                    thumbnailPath = info.thumbnailPath
+                )
+                _exportState.value = ExportState.Idle
+                _editorMessage.value = "Video attached — ready to preview & export MP4"
+            } catch (e: Exception) {
+                Log.e(TAG, "Failed to attach local video to clip", e)
+                _editorMessage.value = "Could not attach video file. Please try another file."
+            }
+        }
+    }
+
+    fun exportYouTubePlan(
+        clip: GeneratedClipEntity,
+        startSeconds: Int,
+        endSeconds: Int,
+        captionHook: String,
+        captionText: String
+    ) {
+        val context = getApplication<Application>()
+        viewModelScope.launch {
+            try {
+                val platform = VideoSourceType.fromStored(clip.sourceType)
+                val url = SocialLinkUtils.openExternalUrl(
+                    sourceType = platform,
+                    sourceUriOrUrl = clip.sourceUriOrUrl,
+                    videoId = clip.youtubeVideoId,
+                    startSeconds = startSeconds
+                )
+                val result = ClipExporter.exportYouTubeClipPlan(
+                    context = context,
+                    clipTitle = clip.title,
+                    youtubeUrl = url,
+                    startSeconds = startSeconds,
+                    endSeconds = endSeconds,
+                    captionHook = captionHook,
+                    captionText = captionText,
+                    highlightReason = clip.highlightReason,
+                    sourceLabel = platform.displayName
+                )
+                _exportState.value = ExportState.Done(
+                    displayPath = result.displayPath,
+                    outputUri = result.outputUri,
+                    appliedQualityLabel = "Highlight Plan (.txt)",
+                    note = "Saved to Downloads/ClipForge. To export a real 4K MP4 clip, tap 'Attach Video File'.",
+                    isVideo = false
+                )
+                _editorMessage.value = "Saved highlight plan to ${result.displayPath}"
+            } catch (e: Exception) {
+                Log.e(TAG, "Failed to export highlight plan", e)
+                _exportState.value = ExportState.Error(
+                    e.localizedMessage ?: "Could not save highlight plan."
                 )
             }
         }
