@@ -563,11 +563,14 @@ class ClipForgeViewModel(application: Application) : AndroidViewModel(applicatio
             } catch (e: Exception) {
                 Log.e(TAG, "Failed to generate highlights", e)
                 val rawMessage = e.localizedMessage.orEmpty()
-                val friendlyMessage = if (rawMessage.contains("Default FirebaseApp is not initialized", ignoreCase = true)) {
-                    "Firebase isn't configured in this APK build (missing google-services.json). Rebuild the APK with app/google-services.json included."
-                } else {
-                    rawMessage.takeIf { it.isNotBlank() }
-                        ?: "Could not generate highlights right now. Please try again."
+                val friendlyMessage = when {
+                    rawMessage.contains("Default FirebaseApp is not initialized", ignoreCase = true) ->
+                        "Firebase isn't configured in this APK build (missing google-services.json). Rebuild the APK with app/google-services.json included."
+                    rawMessage.contains("App Check", ignoreCase = true) || rawMessage.contains("token is invalid", ignoreCase = true) ->
+                        "Firebase App Check rejected the token even after refreshing. Check your internet connection (status bar showed 0 B/s if offline), clear app data if you upgraded from a debug APK, and make sure this release APK was built from GitHub Actions with firebase_applet_config.xml."
+                    else ->
+                        rawMessage.takeIf { it.isNotBlank() }
+                            ?: "Could not generate highlights right now. Please try again."
                 }
                 _processingState.value = ProcessingState.Error(friendlyMessage)
                 ClipNotificationHelper.showError(context, "Could not finish clipping", friendlyMessage)
@@ -577,6 +580,190 @@ class ClipForgeViewModel(application: Application) : AndroidViewModel(applicatio
                 }
             }
         }
+    }
+
+    /**
+     * Slices every uncovered part of a project's full video into sequential 1-minute clips
+     * apart from the clips that were already generated, adds AI hooks/captions, and saves them
+     * into the same project.
+     */
+    fun generateRemainingVideoClips(
+        projectId: Long,
+        chunkSeconds: Int = 60,
+        onNavigateToProcessing: () -> Unit
+    ) {
+        val context = getApplication<Application>()
+        onNavigateToProcessing()
+
+        activeGenerationJob?.cancel()
+        activeGenerationJob = viewModelScope.launch {
+            try {
+                val project = repository.getProject(projectId)
+                    ?: throw IllegalStateException("Project not found.")
+                val existingClips = repository.getClipsForProject(projectId)
+                val totalDuration = project.durationSeconds.coerceAtLeast(15)
+                val uncoveredSegments = computeUncoveredSegments(
+                    totalDurationSeconds = totalDuration,
+                    existingRanges = existingClips.map { it.startSeconds to it.endSeconds },
+                    chunkSeconds = chunkSeconds
+                ).take(60) // Cap at 60 extra 1-minute parts per run to keep memory/time fast.
+
+                if (uncoveredSegments.isEmpty()) {
+                    _processingState.value = ProcessingState.Completed(
+                        projectId = projectId,
+                        generatedCount = 0,
+                        projectTitle = project.title
+                    )
+                    return@launch
+                }
+
+                val style = CaptionStyle.entries.firstOrNull { it.name == project.captionStyle }
+                    ?: CaptionStyle.PUNCHY_VIRAL
+                val sampleClip = existingClips.firstOrNull()
+                val aspectRatio = sampleClip?.aspectRatio ?: _studioState.value.aspectRatio.name
+                val fitMode = sampleClip?.fitMode ?: _studioState.value.fitMode.name
+                val exportQuality = sampleClip?.exportQuality ?: _studioState.value.exportQuality.name
+
+                _processingState.value = ProcessingState.Running(
+                    stepIndex = 1,
+                    statusLabel = "Clipping remaining video",
+                    detailLabel = "Creating ${uncoveredSegments.size} new 1-minute clips covering all remaining parts…",
+                    sourceTitle = project.title,
+                    requestedClipCount = uncoveredSegments.size
+                )
+
+                val drafts = aiService.labelRemainingSegments(
+                    videoTitle = project.title,
+                    sourceType = project.sourceType,
+                    captionStyle = style,
+                    segments = uncoveredSegments,
+                    partOffset = existingClips.size
+                )
+
+                _processingState.value = ProcessingState.Running(
+                    stepIndex = 2,
+                    statusLabel = "Extracting clip thumbnails",
+                    detailLabel = "Preparing previews for ${drafts.size} full-video parts…",
+                    sourceTitle = project.title,
+                    requestedClipCount = drafts.size
+                )
+
+                val isLocal = project.sourceType == VideoSourceType.LOCAL.name
+                val prefix = "part_${projectId}_${System.currentTimeMillis()}"
+                val thumbnails = if (isLocal) {
+                    val uri = Uri.parse(project.sourceUriOrUrl)
+                    drafts.mapIndexed { idx, draft ->
+                        VideoMetadataHelper.extractFrameThumbnail(
+                            context = context,
+                            uri = uri,
+                            timestampSeconds = draft.startSeconds,
+                            filePrefix = "${prefix}_$idx"
+                        ) ?: project.thumbnailPath
+                    }
+                } else {
+                    drafts.map { project.thumbnailPath }
+                }
+
+                _processingState.value = ProcessingState.Running(
+                    stepIndex = 3,
+                    statusLabel = "Saving remaining parts",
+                    detailLabel = "Adding ${drafts.size} clips to ${project.title}…",
+                    sourceTitle = project.title,
+                    requestedClipCount = drafts.size
+                )
+
+                val newEntities = drafts.mapIndexed { idx, draft ->
+                    GeneratedClipEntity(
+                        projectId = projectId,
+                        sourceType = project.sourceType,
+                        sourceUriOrUrl = project.sourceUriOrUrl,
+                        youtubeVideoId = project.youtubeVideoId,
+                        projectTitle = project.title,
+                        projectDurationSeconds = totalDuration,
+                        title = draft.title,
+                        startSeconds = draft.startSeconds,
+                        endSeconds = draft.endSeconds,
+                        highlightScore = draft.highlightScore,
+                        highlightReason = draft.highlightReason,
+                        captionHook = draft.captionHook,
+                        captionText = draft.captionText,
+                        captionStyle = style.name,
+                        aspectRatio = aspectRatio,
+                        fitMode = fitMode,
+                        exportQuality = exportQuality,
+                        thumbnailPath = thumbnails.getOrNull(idx)
+                    )
+                }
+
+                repository.insertClips(newEntities)
+
+                _processingState.value = ProcessingState.Completed(
+                    projectId = projectId,
+                    generatedCount = newEntities.size,
+                    projectTitle = project.title
+                )
+                ClipNotificationHelper.showClipsReady(
+                    context = context,
+                    projectId = projectId,
+                    projectTitle = project.title,
+                    clipCount = newEntities.size
+                )
+            } catch (e: CancellationException) {
+                _processingState.value = ProcessingState.Idle
+                throw e
+            } catch (e: Exception) {
+                Log.e(TAG, "Failed to clip remaining parts", e)
+                val msg = e.localizedMessage ?: "Could not generate remaining video clips."
+                _processingState.value = ProcessingState.Error(msg)
+                ClipNotificationHelper.showError(context, "Could not clip remaining parts", msg)
+            }
+        }
+    }
+
+    private fun computeUncoveredSegments(
+        totalDurationSeconds: Int,
+        existingRanges: List<Pair<Int, Int>>,
+        chunkSeconds: Int
+    ): List<Pair<Int, Int>> {
+        val safeChunk = chunkSeconds.coerceAtLeast(15)
+        val merged = mutableListOf<Pair<Int, Int>>()
+        existingRanges
+            .map { (s, e) -> s.coerceIn(0, totalDurationSeconds) to e.coerceIn(0, totalDurationSeconds) }
+            .filter { (s, e) -> e > s }
+            .sortedBy { it.first }
+            .forEach { (s, e) ->
+                if (merged.isEmpty() || s > merged.last().second) {
+                    merged.add(s to e)
+                } else {
+                    val last = merged.removeAt(merged.lastIndex)
+                    merged.add(last.first to maxOf(last.second, e))
+                }
+            }
+
+        val gaps = mutableListOf<Pair<Int, Int>>()
+        var cursor = 0
+        for ((coveredStart, coveredEnd) in merged) {
+            if (coveredStart - cursor >= 10) {
+                gaps.add(cursor to coveredStart)
+            }
+            cursor = maxOf(cursor, coveredEnd)
+        }
+        if (totalDurationSeconds - cursor >= 10) {
+            gaps.add(cursor to totalDurationSeconds)
+        }
+
+        val segments = mutableListOf<Pair<Int, Int>>()
+        for ((gapStart, gapEnd) in gaps) {
+            var pos = gapStart
+            while (pos < gapEnd) {
+                val end = (pos + safeChunk).coerceAtMost(gapEnd)
+                if (end - pos >= 10) {
+                    segments.add(pos to end)
+                }
+                pos = end
+            }
+        }
+        return segments
     }
 
     fun cancelGeneration() {

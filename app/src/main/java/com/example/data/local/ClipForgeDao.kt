@@ -24,6 +24,12 @@ interface ClipForgeDao {
     @Query("SELECT * FROM generated_clips WHERE id = :clipId LIMIT 1")
     suspend fun getClipById(clipId: Long): GeneratedClipEntity?
 
+    @Query("SELECT * FROM video_projects WHERE id = :projectId LIMIT 1")
+    suspend fun getProjectById(projectId: Long): VideoProjectEntity?
+
+    @Query("SELECT * FROM generated_clips WHERE projectId = :projectId ORDER BY startSeconds ASC")
+    suspend fun getClipsForProject(projectId: Long): List<GeneratedClipEntity>
+
     @Insert(onConflict = OnConflictStrategy.REPLACE)
     suspend fun insertProject(project: VideoProjectEntity): Long
 

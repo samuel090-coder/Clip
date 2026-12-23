@@ -13,6 +13,13 @@ class ClipForgeRepository(private val dao: ClipForgeDao) {
 
     suspend fun getClip(clipId: Long): GeneratedClipEntity? = dao.getClipById(clipId)
 
+    suspend fun getProject(projectId: Long): VideoProjectEntity? = dao.getProjectById(projectId)
+
+    suspend fun getClipsForProject(projectId: Long): List<GeneratedClipEntity> =
+        dao.getClipsForProject(projectId)
+
+    suspend fun insertClips(clips: List<GeneratedClipEntity>) = dao.insertClips(clips)
+
     suspend fun saveProjectWithClips(
         project: VideoProjectEntity,
         clipsBuilder: (projectId: Long) -> List<GeneratedClipEntity>

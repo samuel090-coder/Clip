@@ -170,6 +170,14 @@ private fun ClipForgeApp(
     ) { _ ->
         // Clipping proceeds regardless of whether notifications are allowed.
     }
+    LaunchedEffect(Unit) {
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU &&
+            !ClipNotificationHelper.hasNotificationPermission(context)
+        ) {
+            kotlinx.coroutines.delay(900L)
+            notificationPermissionLauncher.launch(Manifest.permission.POST_NOTIFICATIONS)
+        }
+    }
     val navController = rememberNavController()
     val backStackEntry by navController.currentBackStackEntryAsState()
     val currentRoute = backStackEntry?.destination?.route
@@ -316,11 +324,6 @@ private fun ClipForgeApp(
                             onFitModeChanged = viewModel::onFitModeChanged,
                             onExportQualityChanged = viewModel::onExportQualityChanged,
                             onGenerateClick = {
-                                if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU &&
-                                    !ClipNotificationHelper.hasNotificationPermission(context)
-                                ) {
-                                    notificationPermissionLauncher.launch(Manifest.permission.POST_NOTIFICATIONS)
-                                }
                                 viewModel.startHighlightGeneration {
                                     navController.navigate(Routes.PROCESSING)
                                 }
@@ -378,6 +381,11 @@ private fun ClipForgeApp(
                             onFilterChanged = viewModel::onLibraryFilterChanged,
                             onClearProjectFilter = { viewModel.filterByProject(null) },
                             onDeleteProject = viewModel::deleteProject,
+                            onClipRemainingParts = { projectId ->
+                                viewModel.generateRemainingVideoClips(projectId) {
+                                    navController.navigate(Routes.PROCESSING)
+                                }
+                            },
                             onClipClick = { clipId ->
                                 navController.navigate(Routes.editor(clipId))
                             },

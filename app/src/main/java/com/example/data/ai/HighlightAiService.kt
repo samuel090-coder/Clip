@@ -3,6 +3,7 @@ package com.example.data.ai
 import android.util.Log
 import com.example.data.local.CaptionStyle
 import com.example.data.media.SampledKeyframe
+import com.example.forceRefreshAppCheckToken
 import com.google.firebase.Firebase
 import com.google.firebase.ai.GenerativeModel
 import com.google.firebase.ai.ai
@@ -148,6 +149,7 @@ class HighlightAiService {
         fallback: GenerativeModel,
         block: suspend (GenerativeModel) -> T
     ): T {
+        var triedAppCheckRefresh = false
         try {
             return withTimeout(PRIMARY_TIMEOUT_MS) { block(primary) }
         } catch (e: TimeoutCancellationException) {
@@ -156,6 +158,15 @@ class HighlightAiService {
         } catch (e: CancellationException) {
             throw e
         } catch (e: Exception) {
+            val msg = e.message.orEmpty().lowercase()
+            if ("app check" in msg && !triedAppCheckRefresh) {
+                triedAppCheckRefresh = true
+                Log.w(TAG, "App Check token rejected; force-refreshing token and retrying once", e)
+                val refreshed = forceRefreshAppCheckToken()
+                if (refreshed) {
+                    return withTimeout(PRIMARY_TIMEOUT_MS) { block(primary) }
+                }
+            }
             if (!isTransientAiFailure(e)) {
                 throw e
             }
@@ -283,6 +294,83 @@ class HighlightAiService {
             captionHook = json.optString("captionHook").ifBlank { clipTitle },
             captionText = json.optString("captionText").ifBlank { existingCaption }
         )
+    }
+
+    /**
+     * Generates distinct titles, hooks, and captions for pre-sliced uncovered 1-minute segments
+     * spanning the rest of a video. Always returns exact segments in order with graceful fallback
+     * copy if AI returns partial output or times out.
+     */
+    suspend fun labelRemainingSegments(
+        videoTitle: String,
+        sourceType: String,
+        captionStyle: CaptionStyle,
+        segments: List<Pair<Int, Int>>,
+        partOffset: Int
+    ): List<GeneratedHighlightDraft> {
+        if (segments.isEmpty()) return emptyList()
+        val results = mutableListOf<GeneratedHighlightDraft>()
+
+        segments.chunked(12).forEachIndexed { batchIdx, chunk ->
+            val baseIndex = partOffset + batchIdx * 12
+            val listing = chunk.mapIndexed { idx, (s, e) ->
+                "Part ${baseIndex + idx + 1}: startSeconds=$s, endSeconds=$e (${e - s}s)"
+            }.joinToString("\n")
+
+            val aiBatch = try {
+                val prompt = """
+                    You are a short-form video editor.
+                    The creator already extracted top highlight clips from "$videoTitle" ($sourceType).
+                    Now write unique, engaging titles, opening hooks, and social captions for these remaining sequential segments covering the rest of the video.
+
+                    Style: ${captionStyle.displayName} — ${captionStyle.description}
+                    Segments:
+                    $listing
+
+                    Return EXACTLY ${chunk.size} objects inside 'clips' in the exact same order and keeping each segment's exact startSeconds and endSeconds.
+                """.trimIndent()
+
+                val jsonString = runWithFallback(
+                    primary = primaryHighlightModel,
+                    fallback = fallbackHighlightModel
+                ) { model ->
+                    val buffer = StringBuilder()
+                    model.generateContentStream(prompt).collect { c ->
+                        buffer.append(c.text.orEmpty())
+                    }
+                    buffer.toString()
+                }
+                val root = JSONObject(jsonString)
+                root.optJSONArray("clips")
+            } catch (e: CancellationException) {
+                throw e
+            } catch (e: Exception) {
+                Log.w(TAG, "AI labeling batch failed for remaining segments; using fallback labels", e)
+                null
+            }
+
+            chunk.forEachIndexed { idx, (start, end) ->
+                val partNum = baseIndex + idx + 1
+                val obj = aiBatch?.optJSONObject(idx)
+                results.add(
+                    GeneratedHighlightDraft(
+                        title = obj?.optString("title")?.takeIf { it.isNotBlank() }
+                            ?: "Part $partNum — $videoTitle".take(42),
+                        startSeconds = start,
+                        endSeconds = end,
+                        highlightScore = obj?.optInt("highlightScore", 76)?.coerceIn(68, 92) ?: 76,
+                        highlightReason = obj?.optString("highlightReason")?.takeIf { it.isNotBlank() }
+                            ?: "Sequential 1-minute segment covering part of the full video.",
+                        captionHook = obj?.optString("captionHook")?.takeIf { it.isNotBlank() }
+                            ?: "Part $partNum of the full video",
+                        captionText = obj?.optString("captionText")?.takeIf { it.isNotBlank() }
+                            ?: "Part $partNum from $videoTitle — watch the full breakdown! #FullVideo #Part$partNum #ClipForge"
+                    )
+                )
+            }
+        }
+
+        return results
     }
 
     private fun parseHighlightsJson(

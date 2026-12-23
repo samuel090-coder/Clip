@@ -81,6 +81,7 @@ fun LibraryScreen(
     onFilterChanged: (LibraryFilter) -> Unit,
     onClearProjectFilter: () -> Unit,
     onDeleteProject: (Long) -> Unit,
+    onClipRemainingParts: (Long) -> Unit,
     onClipClick: (Long) -> Unit,
     onToggleFavorite: (GeneratedClipEntity) -> Unit,
     onDeleteClip: (Long) -> Unit,
@@ -190,46 +191,86 @@ fun LibraryScreen(
                 }
             }
 
-            // Active project filter chip banner
+            // Active project filter chip banner + "Clip Rest (1m)" action
             if (activeProject != null) {
+                val coveredSec = clips.sumOf { (it.endSeconds - it.startSeconds).coerceAtLeast(0) }
+                    .coerceAtMost(activeProject.durationSeconds)
+                val hasRemainingParts = activeProject.durationSeconds - coveredSec >= 10
+
                 item {
                     Surface(
-                        shape = RoundedCornerShape(14.dp),
+                        shape = RoundedCornerShape(16.dp),
                         color = ElectricViolet.copy(alpha = 0.16f),
                         border = BorderStroke(1.dp, ElectricViolet.copy(alpha = 0.45f))
                     ) {
-                        Row(
+                        Column(
                             modifier = Modifier
                                 .fillMaxWidth()
-                                .padding(start = 14.dp, end = 6.dp, top = 6.dp, bottom = 6.dp),
-                            verticalAlignment = Alignment.CenterVertically,
-                            horizontalArrangement = Arrangement.SpaceBetween
+                                .padding(horizontal = 14.dp, vertical = 10.dp),
+                            verticalArrangement = Arrangement.spacedBy(10.dp)
                         ) {
-                            Column(modifier = Modifier.weight(1f)) {
-                                Text(
-                                    text = "Showing project",
-                                    style = MaterialTheme.typography.labelSmall.copy(color = NeonMint)
-                                )
-                                Text(
-                                    text = activeProject.title,
-                                    style = MaterialTheme.typography.titleSmall,
-                                    maxLines = 1,
-                                    overflow = TextOverflow.Ellipsis
-                                )
-                            }
-                            Row(verticalAlignment = Alignment.CenterVertically) {
-                                IconButton(onClick = { onDeleteProject(activeProject.id) }) {
-                                    Icon(
-                                        imageVector = Icons.Filled.DeleteOutline,
-                                        contentDescription = stringResource(R.string.action_delete_project),
-                                        tint = MaterialTheme.colorScheme.error
+                            Row(
+                                modifier = Modifier.fillMaxWidth(),
+                                verticalAlignment = Alignment.CenterVertically,
+                                horizontalArrangement = Arrangement.SpaceBetween
+                            ) {
+                                Column(modifier = Modifier.weight(1f)) {
+                                    Text(
+                                        text = "Showing project • ${clips.size} clip${if (clips.size == 1) "" else "s"}",
+                                        style = MaterialTheme.typography.labelSmall.copy(color = NeonMint)
+                                    )
+                                    Text(
+                                        text = activeProject.title,
+                                        style = MaterialTheme.typography.titleSmall,
+                                        maxLines = 1,
+                                        overflow = TextOverflow.Ellipsis
+                                    )
+                                    Text(
+                                        text = "${formatDurationBadge(coveredSec)} of ${formatDurationBadge(activeProject.durationSeconds)} clipped",
+                                        style = MaterialTheme.typography.bodySmall.copy(
+                                            color = MaterialTheme.colorScheme.onSurfaceVariant
+                                        )
                                     )
                                 }
-                                IconButton(onClick = onClearProjectFilter) {
+                                Row(verticalAlignment = Alignment.CenterVertically) {
+                                    IconButton(onClick = { onDeleteProject(activeProject.id) }) {
+                                        Icon(
+                                            imageVector = Icons.Filled.DeleteOutline,
+                                            contentDescription = stringResource(R.string.action_delete_project),
+                                            tint = MaterialTheme.colorScheme.error
+                                        )
+                                    }
+                                    IconButton(onClick = onClearProjectFilter) {
+                                        Icon(
+                                            imageVector = Icons.Filled.Close,
+                                            contentDescription = "Clear project filter",
+                                            tint = Color.White
+                                        )
+                                    }
+                                }
+                            }
+
+                            if (hasRemainingParts) {
+                                Button(
+                                    onClick = { onClipRemainingParts(activeProject.id) },
+                                    shape = RoundedCornerShape(12.dp),
+                                    colors = ButtonDefaults.buttonColors(containerColor = NeonMint),
+                                    modifier = Modifier
+                                        .fillMaxWidth()
+                                        .height(48.dp)
+                                        .testTag("clip_remaining_parts_button")
+                                ) {
                                     Icon(
-                                        imageVector = Icons.Filled.Close,
-                                        contentDescription = "Clear project filter",
-                                        tint = Color.White
+                                        imageVector = Icons.Filled.AutoAwesome,
+                                        contentDescription = null,
+                                        tint = Color(0xFF0B0B10),
+                                        modifier = Modifier.size(18.dp)
+                                    )
+                                    Spacer(Modifier.width(8.dp))
+                                    Text(
+                                        text = "Clip Rest of Video (1-min parts)",
+                                        color = Color(0xFF0B0B10),
+                                        fontWeight = FontWeight.Bold
                                     )
                                 }
                             }

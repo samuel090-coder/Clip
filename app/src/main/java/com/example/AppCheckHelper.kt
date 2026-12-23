@@ -7,6 +7,8 @@ import com.google.firebase.FirebaseApp
 import com.google.firebase.appcheck.FirebaseAppCheck
 import com.google.firebase.appcheck.debug.DebugAppCheckProviderFactory
 import com.google.firebase.appcheck.recaptcha.RecaptchaAppCheckProviderFactory
+import kotlinx.coroutines.suspendCancellableCoroutine
+import kotlin.coroutines.resume
 
 private const val TAG = "AppCheckInit"
 
@@ -27,6 +29,7 @@ fun configureAppCheck(context: Context, intent: Intent?) {
             return
         }
 
+        val appCheck = FirebaseAppCheck.getInstance()
         if (BuildConfig.DEBUG) {
             val debugToken = intent?.getStringExtra(DEBUG_TOKEN_EXTRA)
             if (!debugToken.isNullOrEmpty()) {
@@ -44,7 +47,7 @@ fun configureAppCheck(context: Context, intent: Intent?) {
                 Log.w(TAG, "No debug token found in Intent extra.")
             }
 
-            FirebaseAppCheck.getInstance().installAppCheckProviderFactory(
+            appCheck.installAppCheckProviderFactory(
                 DebugAppCheckProviderFactory.getInstance()
             )
             Log.d(TAG, "DebugAppCheckProviderFactory installed.")
@@ -57,9 +60,18 @@ fun configureAppCheck(context: Context, intent: Intent?) {
             if (resId != 0) {
                 val siteKey = context.getString(resId)
                 if (siteKey.isNotBlank()) {
-                    FirebaseAppCheck.getInstance().installAppCheckProviderFactory(
+                    appCheck.installAppCheckProviderFactory(
                         RecaptchaAppCheckProviderFactory.getInstance(siteKey)
                     )
+                    appCheck.setTokenAutoRefreshEnabled(true)
+                    // Warm up the token early so the first AI request has a valid attested token ready.
+                    appCheck.getAppCheckToken(false)
+                        .addOnSuccessListener {
+                            Log.d(TAG, "reCAPTCHA App Check token warmed up.")
+                        }
+                        .addOnFailureListener { err ->
+                            Log.w(TAG, "Initial App Check token warm-up failed: ${err.message}")
+                        }
                     Log.d(TAG, "RecaptchaAppCheckProviderFactory installed.")
                 } else {
                     Log.e(TAG, "recaptcha_site_key resource string is blank.")
@@ -70,5 +82,26 @@ fun configureAppCheck(context: Context, intent: Intent?) {
         }
     } catch (e: Exception) {
         Log.e(TAG, "Failed to initialize Firebase App Check", e)
+    }
+}
+
+/**
+ * Forces a fresh App Check token exchange when a cached token is stale or rejected.
+ */
+suspend fun forceRefreshAppCheckToken(): Boolean = suspendCancellableCoroutine { cont ->
+    try {
+        FirebaseAppCheck.getInstance().getAppCheckToken(true)
+            .addOnSuccessListener { token ->
+                val ok = token.token.isNotBlank()
+                Log.d(TAG, "Force-refreshed App Check token: success=$ok")
+                if (cont.isActive) cont.resume(ok)
+            }
+            .addOnFailureListener { err ->
+                Log.w(TAG, "Force-refresh App Check token failed: ${err.message}")
+                if (cont.isActive) cont.resume(false)
+            }
+    } catch (e: Exception) {
+        Log.w(TAG, "Force-refresh App Check token threw", e)
+        if (cont.isActive) cont.resume(false)
     }
 }
