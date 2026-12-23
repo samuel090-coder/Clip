@@ -366,6 +366,9 @@ private fun ClipForgeApp(
                             },
                             onRetry = {
                                 viewModel.startHighlightGeneration { }
+                            },
+                            onFastRetry = {
+                                viewModel.startHighlightGeneration(skipKeyframes = true) { }
                             }
                         )
                     }

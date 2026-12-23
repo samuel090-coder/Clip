@@ -189,14 +189,14 @@ object VideoMetadataHelper {
                 return@withContext frames
             }
             val safeDuration = durationSeconds.coerceAtLeast(1)
-            val count = maxFrames.coerceIn(1, 8)
+            val count = maxFrames.coerceIn(1, 5)
             for (i in 0 until count) {
                 val fraction = (i + 0.5) / count.toDouble()
                 val second = (safeDuration * fraction).roundToInt().coerceIn(0, safeDuration - 1)
                 val timeUs = second * 1_000_000L
                 val raw = retriever.getFrameAtTime(timeUs, MediaMetadataRetriever.OPTION_CLOSEST_SYNC)
                 if (raw != null) {
-                    val scaled = scaleBitmap(raw, maxSide = 512)
+                    val scaled = scaleBitmap(raw, maxSide = 320)
                     if (scaled !== raw) {
                         raw.recycle()
                     }

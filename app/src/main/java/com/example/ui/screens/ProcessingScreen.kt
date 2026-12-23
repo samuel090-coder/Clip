@@ -75,7 +75,8 @@ fun ProcessingScreen(
     state: ProcessingState,
     onCompleted: (projectId: Long) -> Unit,
     onCancel: () -> Unit,
-    onRetry: () -> Unit
+    onRetry: () -> Unit,
+    onFastRetry: () -> Unit = {}
 ) {
     BackHandler {
         onCancel()
@@ -270,6 +271,25 @@ fun ProcessingScreen(
                                 .testTag("retry_processing_button")
                         ) {
                             Text(stringResource(R.string.processing_retry))
+                        }
+                    }
+                    if (state.showFastRetryOption) {
+                        Button(
+                            onClick = onFastRetry,
+                            shape = RoundedCornerShape(14.dp),
+                            colors = ButtonDefaults.buttonColors(
+                                containerColor = NeonMint,
+                                contentColor = Color(0xFF0B0B10)
+                            ),
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .height(48.dp)
+                                .testTag("fast_retry_processing_button")
+                        ) {
+                            Text(
+                                text = "Try Without Frames (Fast)",
+                                fontWeight = FontWeight.SemiBold
+                            )
                         }
                     }
                 }

@@ -1,5 +1,6 @@
 package com.example.data.ai
 
+import android.graphics.Bitmap
 import android.util.Log
 import com.example.data.local.CaptionStyle
 import com.example.data.media.SampledKeyframe
@@ -21,10 +22,12 @@ import kotlinx.coroutines.currentCoroutineContext
 import kotlinx.coroutines.ensureActive
 import kotlinx.coroutines.withTimeout
 import org.json.JSONObject
+import java.io.ByteArrayOutputStream
 
 private const val TAG = "HighlightAiService"
 private const val PRIMARY_TIMEOUT_MS = 25_000L
 private const val FALLBACK_TIMEOUT_MS = 35_000L
+private const val KEYFRAME_JPEG_QUALITY = 55
 
 private val TRANSIENT_HTTP_STATUS_REGEX = Regex("\\b(?:429|503|504)\\b")
 private val NON_TRANSIENT_HTTP_STATUS_REGEX = Regex("\\b(?:400|401|403)\\b")
@@ -38,6 +41,11 @@ private val TRANSIENT_SERVER_ERROR_PHRASES = listOf(
     "rate limit",
     "too many requests",
     "deadline exceeded"
+)
+
+private data class CompressedKeyframe(
+    val timestampSeconds: Int,
+    val jpegBytes: ByteArray
 )
 
 data class GeneratedHighlightDraft(
@@ -56,6 +64,14 @@ data class RegeneratedCaptionDraft(
 )
 
 class HighlightAiService {
+
+    @Volatile
+    var lastPayloadKb: Int = 0
+        private set
+
+    @Volatile
+    var lastFailureStage: String = ""
+        private set
 
     private val clipsSchema = Schema.obj(
         properties = mapOf(
@@ -147,14 +163,19 @@ class HighlightAiService {
     private suspend fun <T> runWithFallback(
         primary: GenerativeModel,
         fallback: GenerativeModel,
-        block: suspend (GenerativeModel) -> T
+        onFallback: ((timedOutWithNoResponse: Boolean) -> Unit)? = null,
+        block: suspend (GenerativeModel, isFallback: Boolean, primaryTimedOutSilent: Boolean) -> T
     ): T {
         var triedAppCheckRefresh = false
+        var primaryTimedOutSilent = false
+        lastFailureStage = "primary"
         try {
-            return withTimeout(PRIMARY_TIMEOUT_MS) { block(primary) }
+            return withTimeout(PRIMARY_TIMEOUT_MS) { block(primary, false, false) }
         } catch (e: TimeoutCancellationException) {
             currentCoroutineContext().ensureActive()
-            Log.w(TAG, "Primary model timed out after ${PRIMARY_TIMEOUT_MS}ms; failing over", e)
+            primaryTimedOutSilent = lastFailureStage == "primary"
+            Log.w(TAG, "Primary model timed out after ${PRIMARY_TIMEOUT_MS}ms (silent=$primaryTimedOutSilent); failing over", e)
+            onFallback?.invoke(primaryTimedOutSilent)
         } catch (e: CancellationException) {
             throw e
         } catch (e: Exception) {
@@ -164,15 +185,17 @@ class HighlightAiService {
                 Log.w(TAG, "App Check token rejected; force-refreshing token and retrying once", e)
                 val refreshed = forceRefreshAppCheckToken()
                 if (refreshed) {
-                    return withTimeout(PRIMARY_TIMEOUT_MS) { block(primary) }
+                    return withTimeout(PRIMARY_TIMEOUT_MS) { block(primary, false, false) }
                 }
             }
             if (!isTransientAiFailure(e)) {
                 throw e
             }
             Log.w(TAG, "Primary model hit transient error; failing over", e)
+            onFallback?.invoke(false)
         }
-        return withTimeout(FALLBACK_TIMEOUT_MS) { block(fallback) }
+        lastFailureStage = "fallback"
+        return withTimeout(FALLBACK_TIMEOUT_MS) { block(fallback, true, primaryTimedOutSilent) }
     }
 
     suspend fun detectHighlights(
@@ -184,59 +207,95 @@ class HighlightAiService {
         targetClipLengthSeconds: Int,
         captionStyle: CaptionStyle,
         contextNotes: String,
-        keyframes: List<SampledKeyframe>
+        keyframes: List<SampledKeyframe>,
+        onStatus: (String) -> Unit = {}
     ): List<GeneratedHighlightDraft> {
         val safeDuration = durationSeconds.coerceAtLeast(15)
         val safeTargetLength = targetClipLengthSeconds.coerceAtMost(safeDuration)
         val clipCount = requestedClipCount.coerceIn(1, 10)
 
-        val frameLegend = if (keyframes.isNotEmpty()) {
-            val markers = keyframes.joinToString(", ") { "${it.timestampSeconds}s" }
-            "I attached ${keyframes.size} real keyframes sampled at: $markers. Inspect the visual scenes, subjects, setting, action, and framing closely to choose the most compelling highlight windows and write custom captions based on what is actually visible in the clips."
-        } else {
-            "No local keyframes are attached because this is a $sourceType link. Base your highlight plan on the title, creator, duration, and any notes or transcript cues below."
+        val compressedFrames = keyframes.map { frame ->
+            val out = ByteArrayOutputStream()
+            frame.bitmap.compress(Bitmap.CompressFormat.JPEG, KEYFRAME_JPEG_QUALITY, out)
+            CompressedKeyframe(
+                timestampSeconds = frame.timestampSeconds,
+                jpegBytes = out.toByteArray()
+            )
         }
+        val totalBytes = compressedFrames.sumOf { it.jpegBytes.size }
+        lastPayloadKb = ((totalBytes + 1023) / 1024)
 
-        val promptText = buildString {
-            appendLine("You are an elite short-form video editor and viral clip strategist.")
-            appendLine("Analyze the video details below and identify EXACTLY $clipCount distinct highlight clips.")
-            appendLine()
-            appendLine("Video Title: $videoTitle")
-            if (!authorName.isNullOrBlank()) appendLine("Creator/Channel: $authorName")
-            appendLine("Total Duration: $safeDuration seconds")
-            appendLine("Source Type: $sourceType")
-            appendLine("Target Length Per Clip: ~$safeTargetLength seconds (strictly stay within 0..$safeDuration seconds; avoid overlapping windows where possible)")
-            appendLine("Caption Style: ${captionStyle.displayName} — ${captionStyle.description}")
-            if (contextNotes.isNotBlank()) {
-                appendLine("Creator Notes / Transcript Context:")
-                appendLine(contextNotes.trim())
-            }
-            appendLine()
-            appendLine(frameLegend)
-            appendLine()
-            appendLine("Rules:")
-            appendLine("1. Return EXACTLY $clipCount clip objects inside 'clips'.")
-            appendLine("2. Every clip MUST satisfy 0 <= startSeconds < endSeconds <= $safeDuration.")
-            appendLine("3. Aim for each clip duration to be close to $safeTargetLength seconds (unless total video is shorter).")
-            appendLine("4. Make each captionHook and captionText unique, natural, and tailored to what happens in that specific clip.")
-            appendLine("5. Score highlightScore realistically from 72 to 98 based on hook strength and pacing.")
-        }
-
-        val multimodalPrompt = content {
-            keyframes.forEach { frame ->
+        fun buildPrompt(frames: List<CompressedKeyframe>) = content {
+            frames.forEach { frame ->
                 text("Keyframe at ${frame.timestampSeconds}s:")
-                image(frame.bitmap)
+                inlineData(frame.jpegBytes, "image/jpeg")
+            }
+            val frameLegend = if (frames.isNotEmpty()) {
+                val markers = frames.joinToString(", ") { "${it.timestampSeconds}s" }
+                "Attached ${frames.size} keyframes at: $markers. Inspect the scenes and action to pick standout highlight windows and custom captions."
+            } else {
+                "No keyframes attached. Base your highlight plan on the title, creator, duration, and notes below."
+            }
+
+            val promptText = buildString {
+                appendLine("You are a short-form video editor and viral clip strategist.")
+                appendLine("Identify EXACTLY $clipCount distinct highlight clips for this video.")
+                appendLine()
+                appendLine("Title: $videoTitle")
+                if (!authorName.isNullOrBlank()) appendLine("Creator: $authorName")
+                appendLine("Duration: ${safeDuration}s | Source: $sourceType")
+                appendLine("Target clip length: ~${safeTargetLength}s (avoid overlap where possible)")
+                appendLine("Caption style: ${captionStyle.displayName} — ${captionStyle.description}")
+                if (contextNotes.isNotBlank()) {
+                    appendLine("Notes: ${contextNotes.trim()}")
+                }
+                appendLine()
+                appendLine(frameLegend)
+                appendLine()
+                appendLine("Rules:")
+                appendLine("1. Return EXACTLY $clipCount objects in 'clips'.")
+                appendLine("2. Every clip: 0 <= startSeconds < endSeconds <= $safeDuration, length close to ${safeTargetLength}s.")
+                appendLine("3. Keep highlightReason concise (max 1 short sentence). Keep captionText punchy (1-2 short sentences + 2 hashtags).")
+                appendLine("4. Score highlightScore 72-98.")
             }
             text(promptText)
         }
 
+        val fullPrompt = buildPrompt(compressedFrames)
+        if (compressedFrames.isNotEmpty()) {
+            onStatus("Sending ${compressedFrames.size} compact frames (~${lastPayloadKb} KB) to AI…")
+        } else {
+            onStatus("Sending video details to AI (fast text mode)…")
+        }
+
         val jsonString = runWithFallback(
             primary = primaryHighlightModel,
-            fallback = fallbackHighlightModel
-        ) { model ->
+            fallback = fallbackHighlightModel,
+            onFallback = { silent ->
+                if (silent && compressedFrames.size > 2) {
+                    onStatus("Primary AI slow — retrying with fast model & 2 frames…")
+                } else {
+                    onStatus("Primary AI slow — switching to fast Gemini model…")
+                }
+            }
+        ) { model, isFallback, primaryTimedOutSilent ->
+            val promptToSend = if (isFallback && primaryTimedOutSilent && compressedFrames.size > 2) {
+                val reduced = listOf(compressedFrames.first(), compressedFrames.last())
+                lastPayloadKb = ((reduced.sumOf { it.jpegBytes.size } + 1023) / 1024)
+                buildPrompt(reduced)
+            } else {
+                fullPrompt
+            }
+            var announcedStream = false
             val buffer = StringBuilder()
-            model.generateContentStream(multimodalPrompt).collect { chunk ->
-                buffer.append(chunk.text.orEmpty())
+            model.generateContentStream(promptToSend).collect { chunk ->
+                val text = chunk.text.orEmpty()
+                if (text.isNotEmpty() && !announcedStream) {
+                    announcedStream = true
+                    lastFailureStage = if (isFallback) "fallback_streaming" else "primary_streaming"
+                    onStatus("Receiving highlight plan from AI…")
+                }
+                buffer.append(text)
             }
             buffer.toString()
         }
@@ -277,10 +336,16 @@ class HighlightAiService {
         val jsonString = runWithFallback(
             primary = primaryCaptionModel,
             fallback = fallbackCaptionModel
-        ) { model ->
+        ) { model, isFallback, _ ->
+            var announced = false
             val buffer = StringBuilder()
             model.generateContentStream(prompt).collect { chunk ->
-                buffer.append(chunk.text.orEmpty())
+                val text = chunk.text.orEmpty()
+                if (text.isNotEmpty() && !announced) {
+                    announced = true
+                    lastFailureStage = if (isFallback) "fallback_streaming" else "primary_streaming"
+                }
+                buffer.append(text)
             }
             buffer.toString()
         }
@@ -333,10 +398,16 @@ class HighlightAiService {
                 val jsonString = runWithFallback(
                     primary = primaryHighlightModel,
                     fallback = fallbackHighlightModel
-                ) { model ->
+                ) { model, isFallback, _ ->
+                    var announced = false
                     val buffer = StringBuilder()
                     model.generateContentStream(prompt).collect { c ->
-                        buffer.append(c.text.orEmpty())
+                        val text = c.text.orEmpty()
+                        if (text.isNotEmpty() && !announced) {
+                            announced = true
+                            lastFailureStage = if (isFallback) "fallback_streaming" else "primary_streaming"
+                        }
+                        buffer.append(text)
                     }
                     buffer.toString()
                 }

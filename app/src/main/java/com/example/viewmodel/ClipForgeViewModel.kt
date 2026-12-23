@@ -2,11 +2,14 @@ package com.example.viewmodel
 
 import android.app.Application
 import android.content.Context
+import android.net.ConnectivityManager
+import android.net.NetworkCapabilities
 import android.net.Uri
 import android.util.Log
 import androidx.lifecycle.AndroidViewModel
 import androidx.lifecycle.viewModelScope
 import com.example.data.ai.HighlightAiService
+import com.example.lastAppCheckError
 import com.example.data.local.CaptionStyle
 import com.example.data.local.ClipAspectRatio
 import com.example.data.local.ClipForgeDatabase
@@ -71,7 +74,10 @@ sealed interface ProcessingState {
         val projectTitle: String
     ) : ProcessingState
 
-    data class Error(val message: String) : ProcessingState
+    data class Error(
+        val message: String,
+        val showFastRetryOption: Boolean = false
+    ) : ProcessingState
 }
 
 sealed interface ExportState {
@@ -360,7 +366,10 @@ class ClipForgeViewModel(application: Application) : AndroidViewModel(applicatio
         _studioState.update { it.copy(exportQuality = quality) }
     }
 
-    fun startHighlightGeneration(onNavigateToProcessing: () -> Unit) {
+    fun startHighlightGeneration(
+        skipKeyframes: Boolean = false,
+        onNavigateToProcessing: () -> Unit
+    ) {
         val state = _studioState.value
         val hasValidLocal = state.sourceType == VideoSourceType.LOCAL && state.localVideo != null
         val linkPlatform = if (state.sourceType.isLinkSource) state.sourceType else null
@@ -407,20 +416,22 @@ class ClipForgeViewModel(application: Application) : AndroidViewModel(applicatio
                     baseThumbnailPath = lv.thumbnailPath
                     resolvedVideoId = null
 
-                    _processingState.value = ProcessingState.Running(
-                        stepIndex = 0,
-                        statusLabel = "Scanning video frames",
-                        detailLabel = "Sampling key moments across your video for visual AI analysis…",
-                        sourceTitle = resolvedTitle,
-                        requestedClipCount = state.clipCount
-                    )
-                    val frameCount = if (durationSeconds >= 180) 8 else 6
-                    keyframes = VideoMetadataHelper.sampleKeyframes(
-                        context = context,
-                        uri = Uri.parse(lv.uri),
-                        durationSeconds = durationSeconds,
-                        maxFrames = frameCount
-                    )
+                    if (!skipKeyframes) {
+                        _processingState.value = ProcessingState.Running(
+                            stepIndex = 0,
+                            statusLabel = "Scanning video frames",
+                            detailLabel = "Sampling lightweight key moments for visual AI analysis…",
+                            sourceTitle = resolvedTitle,
+                            requestedClipCount = state.clipCount
+                        )
+                        val frameCount = if (durationSeconds >= 180) 5 else 4
+                        keyframes = VideoMetadataHelper.sampleKeyframes(
+                            context = context,
+                            uri = Uri.parse(lv.uri),
+                            durationSeconds = durationSeconds,
+                            maxFrames = frameCount
+                        )
+                    }
                 } else {
                     val rawUrl = state.youtubeUrlInput.trim()
                     val extractedId = SocialLinkUtils.extractVideoId(sourceType, rawUrl)
@@ -468,7 +479,16 @@ class ClipForgeViewModel(application: Application) : AndroidViewModel(applicatio
                     targetClipLengthSeconds = state.targetDurationSeconds,
                     captionStyle = state.captionStyle,
                     contextNotes = state.contextNotes,
-                    keyframes = keyframes
+                    keyframes = keyframes,
+                    onStatus = { statusText ->
+                        _processingState.value = ProcessingState.Running(
+                            stepIndex = 1,
+                            statusLabel = "Detecting top highlights",
+                            detailLabel = statusText,
+                            sourceTitle = resolvedTitle,
+                            requestedClipCount = state.clipCount
+                        )
+                    }
                 )
 
                 _processingState.value = ProcessingState.Running(
@@ -553,9 +573,24 @@ class ClipForgeViewModel(application: Application) : AndroidViewModel(applicatio
                     clipCount = drafts.size
                 )
             } catch (e: TimeoutCancellationException) {
-                Log.e(TAG, "AI highlight detection timed out", e)
-                val msg = "AI analysis timed out. Check your connection and try again."
-                _processingState.value = ProcessingState.Error(msg)
+                Log.e(TAG, "AI highlight detection timed out (stage=${aiService.lastFailureStage}, payload=${aiService.lastPayloadKb}KB, appCheckErr=$lastAppCheckError)", e)
+                val isOnline = hasActiveNetwork(context)
+                val appCheckErr = lastAppCheckError
+                val hadFrames = state.sourceType == VideoSourceType.LOCAL && !skipKeyframes && keyframes.isNotEmpty()
+                val msg = when {
+                    !isOnline ->
+                        "No active internet connection detected. Turn on Wi-Fi or mobile data and try again."
+                    !appCheckErr.isNullOrBlank() ->
+                        "Your phone is online, but App Check security verification failed/stalled: $appCheckErr. Tap Try Again (or clear app data if you upgraded from a debug build)."
+                    hadFrames ->
+                        "Your phone is online, but the AI request timed out after 60s (uploaded ~${aiService.lastPayloadKb} KB of video frames). Tap \"Try Without Frames (Fast)\" below to generate immediately using video details."
+                    else ->
+                        "Your phone is online, but the AI server took longer than 60s to reply (stage: ${aiService.lastFailureStage.ifBlank { "unknown" }}). Please wait a moment and tap Try Again."
+                }
+                _processingState.value = ProcessingState.Error(
+                    message = msg,
+                    showFastRetryOption = hadFrames
+                )
                 ClipNotificationHelper.showError(context, "ClipForge stopped", msg)
             } catch (e: CancellationException) {
                 _processingState.value = ProcessingState.Idle
@@ -567,7 +602,7 @@ class ClipForgeViewModel(application: Application) : AndroidViewModel(applicatio
                     rawMessage.contains("Default FirebaseApp is not initialized", ignoreCase = true) ->
                         "Firebase isn't configured in this APK build (missing google-services.json). Rebuild the APK with app/google-services.json included."
                     rawMessage.contains("App Check", ignoreCase = true) || rawMessage.contains("token is invalid", ignoreCase = true) ->
-                        "Firebase App Check rejected the token even after refreshing. Check your internet connection (status bar showed 0 B/s if offline), clear app data if you upgraded from a debug APK, and make sure this release APK was built from GitHub Actions with firebase_applet_config.xml."
+                        "Firebase App Check rejected the token even after refreshing. Check your internet connection, clear app data if you upgraded from a debug APK, and make sure this release APK was built from GitHub Actions with firebase_applet_config.xml."
                     else ->
                         rawMessage.takeIf { it.isNotBlank() }
                             ?: "Could not generate highlights right now. Please try again."
@@ -1078,5 +1113,18 @@ class ClipForgeViewModel(application: Application) : AndroidViewModel(applicatio
             defaultFitMode = fit,
             defaultExportQuality = quality
         )
+    }
+
+    private fun hasActiveNetwork(context: Context): Boolean {
+        return try {
+            val cm = context.getSystemService(ConnectivityManager::class.java) ?: return true
+            val network = cm.activeNetwork ?: return false
+            val caps = cm.getNetworkCapabilities(network) ?: return false
+            caps.hasCapability(NetworkCapabilities.NET_CAPABILITY_INTERNET) &&
+                caps.hasCapability(NetworkCapabilities.NET_CAPABILITY_VALIDATED)
+        } catch (_: Exception) {
+            // Avoid falsely claiming offline if capability lookup fails on an older ROM.
+            true
+        }
     }
 }
