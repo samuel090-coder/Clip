@@ -73,6 +73,10 @@ class HighlightAiService {
     var lastFailureStage: String = ""
         private set
 
+    @Volatile
+    var lastDiagnosticTrace: String = ""
+        private set
+
     private val clipsSchema = Schema.obj(
         properties = mapOf(
             "clips" to Schema.array(
@@ -163,39 +167,82 @@ class HighlightAiService {
     private suspend fun <T> runWithFallback(
         primary: GenerativeModel,
         fallback: GenerativeModel,
+        skipPrimary: Boolean = false,
         onFallback: ((timedOutWithNoResponse: Boolean) -> Unit)? = null,
         block: suspend (GenerativeModel, isFallback: Boolean, primaryTimedOutSilent: Boolean) -> T
     ): T {
+        val trace = mutableListOf<String>()
         var triedAppCheckRefresh = false
         var primaryTimedOutSilent = false
-        lastFailureStage = "primary"
-        try {
-            return withTimeout(PRIMARY_TIMEOUT_MS) { block(primary, false, false) }
+
+        if (!skipPrimary) {
+            lastFailureStage = "primary"
+            val t0 = System.currentTimeMillis()
+            try {
+                val res = withTimeout(PRIMARY_TIMEOUT_MS) { block(primary, false, false) }
+                trace.add("primary OK (${System.currentTimeMillis() - t0}ms)")
+                lastDiagnosticTrace = trace.joinToString("\n")
+                return res
+            } catch (e: TimeoutCancellationException) {
+                currentCoroutineContext().ensureActive()
+                val elapsed = System.currentTimeMillis() - t0
+                primaryTimedOutSilent = lastFailureStage == "primary"
+                trace.add("primary TIMEOUT ${elapsed}ms (gotData=${!primaryTimedOutSilent})")
+                lastDiagnosticTrace = trace.joinToString("\n")
+                Log.w(TAG, "Primary model timed out after ${elapsed}ms (silent=$primaryTimedOutSilent); failing over", e)
+                onFallback?.invoke(primaryTimedOutSilent)
+            } catch (e: CancellationException) {
+                throw e
+            } catch (e: Exception) {
+                val elapsed = System.currentTimeMillis() - t0
+                val msg = e.message.orEmpty().lowercase()
+                trace.add("primary ERR ${elapsed}ms: ${e.javaClass.simpleName} (${e.message?.take(120)})")
+                lastDiagnosticTrace = trace.joinToString("\n")
+                if ("app check" in msg && !triedAppCheckRefresh) {
+                    triedAppCheckRefresh = true
+                    Log.w(TAG, "App Check token rejected; force-refreshing token and retrying once", e)
+                    val refreshed = forceRefreshAppCheckToken()
+                    trace.add("appCheckRefresh=$refreshed")
+                    lastDiagnosticTrace = trace.joinToString("\n")
+                    if (refreshed) {
+                        val tRetry = System.currentTimeMillis()
+                        val res = withTimeout(PRIMARY_TIMEOUT_MS) { block(primary, false, false) }
+                        trace.add("primaryRetry OK (${System.currentTimeMillis() - tRetry}ms)")
+                        lastDiagnosticTrace = trace.joinToString("\n")
+                        return res
+                    }
+                }
+                if (!isTransientAiFailure(e)) {
+                    throw e
+                }
+                Log.w(TAG, "Primary model hit transient error; failing over", e)
+                onFallback?.invoke(false)
+            }
+        } else {
+            trace.add("primary SKIPPED (fast mode)")
+        }
+
+        lastFailureStage = "fallback"
+        val t1 = System.currentTimeMillis()
+        return try {
+            val res = withTimeout(FALLBACK_TIMEOUT_MS) { block(fallback, true, primaryTimedOutSilent) }
+            trace.add("fallback OK (${System.currentTimeMillis() - t1}ms)")
+            lastDiagnosticTrace = trace.joinToString("\n")
+            res
         } catch (e: TimeoutCancellationException) {
-            currentCoroutineContext().ensureActive()
-            primaryTimedOutSilent = lastFailureStage == "primary"
-            Log.w(TAG, "Primary model timed out after ${PRIMARY_TIMEOUT_MS}ms (silent=$primaryTimedOutSilent); failing over", e)
-            onFallback?.invoke(primaryTimedOutSilent)
+            val elapsed = System.currentTimeMillis() - t1
+            val gotData = lastFailureStage == "fallback_streaming"
+            trace.add("fallback TIMEOUT ${elapsed}ms (gotData=$gotData)")
+            lastDiagnosticTrace = trace.joinToString("\n")
+            throw e
         } catch (e: CancellationException) {
             throw e
         } catch (e: Exception) {
-            val msg = e.message.orEmpty().lowercase()
-            if ("app check" in msg && !triedAppCheckRefresh) {
-                triedAppCheckRefresh = true
-                Log.w(TAG, "App Check token rejected; force-refreshing token and retrying once", e)
-                val refreshed = forceRefreshAppCheckToken()
-                if (refreshed) {
-                    return withTimeout(PRIMARY_TIMEOUT_MS) { block(primary, false, false) }
-                }
-            }
-            if (!isTransientAiFailure(e)) {
-                throw e
-            }
-            Log.w(TAG, "Primary model hit transient error; failing over", e)
-            onFallback?.invoke(false)
+            val elapsed = System.currentTimeMillis() - t1
+            trace.add("fallback ERR ${elapsed}ms: ${e.javaClass.simpleName} (${e.message?.take(120)})")
+            lastDiagnosticTrace = trace.joinToString("\n")
+            throw e
         }
-        lastFailureStage = "fallback"
-        return withTimeout(FALLBACK_TIMEOUT_MS) { block(fallback, true, primaryTimedOutSilent) }
     }
 
     suspend fun detectHighlights(
@@ -208,6 +255,7 @@ class HighlightAiService {
         captionStyle: CaptionStyle,
         contextNotes: String,
         keyframes: List<SampledKeyframe>,
+        preferFastModel: Boolean = false,
         onStatus: (String) -> Unit = {}
     ): List<GeneratedHighlightDraft> {
         val safeDuration = durationSeconds.coerceAtLeast(15)
@@ -262,7 +310,9 @@ class HighlightAiService {
         }
 
         val fullPrompt = buildPrompt(compressedFrames)
-        if (compressedFrames.isNotEmpty()) {
+        if (preferFastModel) {
+            onStatus("Fast mode: calling gemini-3.5-flash-lite directly…")
+        } else if (compressedFrames.isNotEmpty()) {
             onStatus("Sending ${compressedFrames.size} compact frames (~${lastPayloadKb} KB) to AI…")
         } else {
             onStatus("Sending video details to AI (fast text mode)…")
@@ -271,6 +321,7 @@ class HighlightAiService {
         val jsonString = runWithFallback(
             primary = primaryHighlightModel,
             fallback = fallbackHighlightModel,
+            skipPrimary = preferFastModel,
             onFallback = { silent ->
                 if (silent && compressedFrames.size > 2) {
                     onStatus("Primary AI slow — retrying with fast model & 2 frames…")

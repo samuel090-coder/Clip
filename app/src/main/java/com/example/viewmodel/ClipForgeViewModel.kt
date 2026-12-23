@@ -8,8 +8,10 @@ import android.net.Uri
 import android.util.Log
 import androidx.lifecycle.AndroidViewModel
 import androidx.lifecycle.viewModelScope
+import com.example.BuildConfig
 import com.example.data.ai.HighlightAiService
 import com.example.lastAppCheckError
+import com.example.snapshotAppCheckStatus
 import com.example.data.local.CaptionStyle
 import com.example.data.local.ClipAspectRatio
 import com.example.data.local.ClipForgeDatabase
@@ -76,7 +78,8 @@ sealed interface ProcessingState {
 
     data class Error(
         val message: String,
-        val showFastRetryOption: Boolean = false
+        val showFastRetryOption: Boolean = false,
+        val diagnosticDetails: String = ""
     ) : ProcessingState
 }
 
@@ -395,6 +398,8 @@ class ClipForgeViewModel(application: Application) : AndroidViewModel(applicatio
         activeGenerationJob = viewModelScope.launch {
             val context = getApplication<Application>()
             var keyframes: List<SampledKeyframe> = emptyList()
+            var samplingMs = 0L
+            var videoDurationLog = 0
             try {
                 val sourceType = state.sourceType
                 val resolvedTitle: String
@@ -413,6 +418,7 @@ class ClipForgeViewModel(application: Application) : AndroidViewModel(applicatio
                     authorName = null
                     sourceUriOrUrl = lv.uri
                     durationSeconds = lv.durationSeconds
+                    videoDurationLog = durationSeconds
                     baseThumbnailPath = lv.thumbnailPath
                     resolvedVideoId = null
 
@@ -424,6 +430,7 @@ class ClipForgeViewModel(application: Application) : AndroidViewModel(applicatio
                             sourceTitle = resolvedTitle,
                             requestedClipCount = state.clipCount
                         )
+                        val tSample = System.currentTimeMillis()
                         val frameCount = if (durationSeconds >= 180) 5 else 4
                         keyframes = VideoMetadataHelper.sampleKeyframes(
                             context = context,
@@ -431,6 +438,7 @@ class ClipForgeViewModel(application: Application) : AndroidViewModel(applicatio
                             durationSeconds = durationSeconds,
                             maxFrames = frameCount
                         )
+                        samplingMs = System.currentTimeMillis() - tSample
                     }
                 } else {
                     val rawUrl = state.youtubeUrlInput.trim()
@@ -480,6 +488,7 @@ class ClipForgeViewModel(application: Application) : AndroidViewModel(applicatio
                     captionStyle = state.captionStyle,
                     contextNotes = state.contextNotes,
                     keyframes = keyframes,
+                    preferFastModel = skipKeyframes,
                     onStatus = { statusText ->
                         _processingState.value = ProcessingState.Running(
                             stepIndex = 1,
@@ -573,7 +582,18 @@ class ClipForgeViewModel(application: Application) : AndroidViewModel(applicatio
                     clipCount = drafts.size
                 )
             } catch (e: TimeoutCancellationException) {
-                Log.e(TAG, "AI highlight detection timed out (stage=${aiService.lastFailureStage}, payload=${aiService.lastPayloadKb}KB, appCheckErr=$lastAppCheckError)", e)
+                val diag = buildDiagnosticsReport(
+                    context = context,
+                    sourceType = state.sourceType.name,
+                    durationSeconds = if (videoDurationLog > 0) videoDurationLog else state.youtubeEstimatedMinutes * 60,
+                    clipCount = state.clipCount,
+                    targetLength = state.targetDurationSeconds,
+                    frameCount = keyframes.size,
+                    samplingMs = samplingMs,
+                    skipKeyframes = skipKeyframes,
+                    errorSummary = "TimeoutCancellationException"
+                )
+                Log.e(TAG, "AI highlight detection timed out\n$diag", e)
                 val isOnline = hasActiveNetwork(context)
                 val appCheckErr = lastAppCheckError
                 val hadFrames = state.sourceType == VideoSourceType.LOCAL && !skipKeyframes && keyframes.isNotEmpty()
@@ -589,14 +609,26 @@ class ClipForgeViewModel(application: Application) : AndroidViewModel(applicatio
                 }
                 _processingState.value = ProcessingState.Error(
                     message = msg,
-                    showFastRetryOption = hadFrames
+                    showFastRetryOption = hadFrames,
+                    diagnosticDetails = diag
                 )
                 ClipNotificationHelper.showError(context, "ClipForge stopped", msg)
             } catch (e: CancellationException) {
                 _processingState.value = ProcessingState.Idle
                 throw e
             } catch (e: Exception) {
-                Log.e(TAG, "Failed to generate highlights", e)
+                val diag = buildDiagnosticsReport(
+                    context = context,
+                    sourceType = state.sourceType.name,
+                    durationSeconds = if (videoDurationLog > 0) videoDurationLog else state.youtubeEstimatedMinutes * 60,
+                    clipCount = state.clipCount,
+                    targetLength = state.targetDurationSeconds,
+                    frameCount = keyframes.size,
+                    samplingMs = samplingMs,
+                    skipKeyframes = skipKeyframes,
+                    errorSummary = "${e.javaClass.simpleName}: ${e.localizedMessage.orEmpty().take(160)}"
+                )
+                Log.e(TAG, "Failed to generate highlights\n$diag", e)
                 val rawMessage = e.localizedMessage.orEmpty()
                 val friendlyMessage = when {
                     rawMessage.contains("Default FirebaseApp is not initialized", ignoreCase = true) ->
@@ -607,7 +639,11 @@ class ClipForgeViewModel(application: Application) : AndroidViewModel(applicatio
                         rawMessage.takeIf { it.isNotBlank() }
                             ?: "Could not generate highlights right now. Please try again."
                 }
-                _processingState.value = ProcessingState.Error(friendlyMessage)
+                _processingState.value = ProcessingState.Error(
+                    message = friendlyMessage,
+                    showFastRetryOption = state.sourceType == VideoSourceType.LOCAL && !skipKeyframes,
+                    diagnosticDetails = diag
+                )
                 ClipNotificationHelper.showError(context, "Could not finish clipping", friendlyMessage)
             } finally {
                 keyframes.forEach { kf ->
@@ -1126,5 +1162,47 @@ class ClipForgeViewModel(application: Application) : AndroidViewModel(applicatio
             // Avoid falsely claiming offline if capability lookup fails on an older ROM.
             true
         }
+    }
+
+    private fun networkSummary(context: Context): String {
+        return try {
+            val cm = context.getSystemService(ConnectivityManager::class.java) ?: return "unknown"
+            val network = cm.activeNetwork ?: return "NO_ACTIVE_NETWORK"
+            val caps = cm.getNetworkCapabilities(network) ?: return "NO_CAPS"
+            val transport = when {
+                caps.hasTransport(NetworkCapabilities.TRANSPORT_WIFI) -> "WiFi"
+                caps.hasTransport(NetworkCapabilities.TRANSPORT_CELLULAR) -> "Cellular"
+                caps.hasTransport(NetworkCapabilities.TRANSPORT_ETHERNET) -> "Ethernet"
+                caps.hasTransport(NetworkCapabilities.TRANSPORT_VPN) -> "VPN"
+                else -> "Other"
+            }
+            val inet = caps.hasCapability(NetworkCapabilities.NET_CAPABILITY_INTERNET)
+            val valid = caps.hasCapability(NetworkCapabilities.NET_CAPABILITY_VALIDATED)
+            "$transport (internet=$inet, validated=$valid)"
+        } catch (e: Exception) {
+            "err: ${e.javaClass.simpleName}"
+        }
+    }
+
+    private fun buildDiagnosticsReport(
+        context: Context,
+        sourceType: String,
+        durationSeconds: Int,
+        clipCount: Int,
+        targetLength: Int,
+        frameCount: Int,
+        samplingMs: Long,
+        skipKeyframes: Boolean,
+        errorSummary: String
+    ): String = buildString {
+        appendLine("Build: v${BuildConfig.VERSION_NAME} (#${BuildConfig.VERSION_CODE}, ${if (BuildConfig.DEBUG) "debug" else "release"})")
+        appendLine("Net: ${networkSummary(context)}")
+        appendLine("AppCheck: ${snapshotAppCheckStatus()}")
+        appendLine("Video: $sourceType, ${durationSeconds}s, req=${clipCount}×${targetLength}s")
+        appendLine("Frames: ${if (skipKeyframes) "skipped" else "$frameCount (${aiService.lastPayloadKb}KB, sample=${samplingMs}ms)"}")
+        if (aiService.lastDiagnosticTrace.isNotBlank()) {
+            appendLine(aiService.lastDiagnosticTrace)
+        }
+        append("Err: $errorSummary")
     }
 }

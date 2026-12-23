@@ -25,6 +25,18 @@ var isAppCheckTokenReady: Boolean = false
 var lastAppCheckError: String? = null
     private set
 
+@Volatile
+var lastAppCheckStatus: String = "initializing"
+    private set
+
+fun snapshotAppCheckStatus(): String {
+    return when {
+        isAppCheckTokenReady -> "OK (ready)"
+        !lastAppCheckError.isNullOrBlank() -> "FAILED: $lastAppCheckError"
+        else -> lastAppCheckStatus
+    }
+}
+
 fun configureAppCheck(context: Context, intent: Intent?) {
     try {
         val app = if (FirebaseApp.getApps(context).isEmpty()) {
@@ -34,6 +46,7 @@ fun configureAppCheck(context: Context, intent: Intent?) {
         }
         if (app == null) {
             lastAppCheckError = "FirebaseApp failed to initialize (missing google-services.json)."
+            lastAppCheckStatus = "firebase_not_init"
             Log.e(TAG, "FirebaseApp could not initialize — verify app/google-services.json was included in this APK build.")
             return
         }
@@ -59,6 +72,7 @@ fun configureAppCheck(context: Context, intent: Intent?) {
             appCheck.installAppCheckProviderFactory(
                 DebugAppCheckProviderFactory.getInstance()
             )
+            lastAppCheckStatus = "debug_provider_installed"
             Log.d(TAG, "DebugAppCheckProviderFactory installed.")
         } else {
             val resId = context.resources.getIdentifier(
@@ -73,30 +87,39 @@ fun configureAppCheck(context: Context, intent: Intent?) {
                         RecaptchaAppCheckProviderFactory.getInstance(siteKey)
                     )
                     appCheck.setTokenAutoRefreshEnabled(true)
+                    lastAppCheckStatus = "recaptcha_warming_up"
+                    val startMs = System.currentTimeMillis()
                     // Warm up the token early so the first AI request has a valid attested token ready.
                     appCheck.getAppCheckToken(false)
                         .addOnSuccessListener { token ->
+                            val elapsed = System.currentTimeMillis() - startMs
                             isAppCheckTokenReady = token.token.isNotBlank()
                             lastAppCheckError = null
-                            Log.d(TAG, "reCAPTCHA App Check token warmed up.")
+                            lastAppCheckStatus = "ready (${elapsed}ms)"
+                            Log.d(TAG, "reCAPTCHA App Check token warmed up in ${elapsed}ms.")
                         }
                         .addOnFailureListener { err ->
+                            val elapsed = System.currentTimeMillis() - startMs
                             isAppCheckTokenReady = false
                             lastAppCheckError = err.message ?: "reCAPTCHA token fetch failed."
-                            Log.w(TAG, "Initial App Check token warm-up failed: ${err.message}")
+                            lastAppCheckStatus = "failed (${elapsed}ms): ${err.javaClass.simpleName}"
+                            Log.w(TAG, "Initial App Check token warm-up failed after ${elapsed}ms: ${err.message}")
                         }
                     Log.d(TAG, "RecaptchaAppCheckProviderFactory installed.")
                 } else {
                     lastAppCheckError = "reCAPTCHA site key is blank in firebase_applet_config.xml."
+                    lastAppCheckStatus = "missing_site_key"
                     Log.e(TAG, "recaptcha_site_key resource string is blank.")
                 }
             } else {
                 lastAppCheckError = "reCAPTCHA site key resource missing in this APK."
+                lastAppCheckStatus = "missing_site_key_res"
                 Log.e(TAG, "recaptcha_site_key string resource not found in package.")
             }
         }
     } catch (e: Exception) {
         lastAppCheckError = e.message ?: "Failed to initialize App Check."
+        lastAppCheckStatus = "init_exception: ${e.javaClass.simpleName}"
         Log.e(TAG, "Failed to initialize Firebase App Check", e)
     }
 }
@@ -105,24 +128,34 @@ fun configureAppCheck(context: Context, intent: Intent?) {
  * Forces a fresh App Check token exchange when a cached token is stale or rejected.
  */
 suspend fun forceRefreshAppCheckToken(): Boolean = suspendCancellableCoroutine { cont ->
+    val startMs = System.currentTimeMillis()
     try {
         FirebaseAppCheck.getInstance().getAppCheckToken(true)
             .addOnSuccessListener { token ->
+                val elapsed = System.currentTimeMillis() - startMs
                 val ok = token.token.isNotBlank()
                 isAppCheckTokenReady = ok
-                if (ok) lastAppCheckError = null
-                Log.d(TAG, "Force-refreshed App Check token: success=$ok")
+                if (ok) {
+                    lastAppCheckError = null
+                    lastAppCheckStatus = "refreshed (${elapsed}ms)"
+                } else {
+                    lastAppCheckStatus = "refresh_blank (${elapsed}ms)"
+                }
+                Log.d(TAG, "Force-refreshed App Check token: success=$ok (${elapsed}ms)")
                 if (cont.isActive) cont.resume(ok)
             }
             .addOnFailureListener { err ->
+                val elapsed = System.currentTimeMillis() - startMs
                 isAppCheckTokenReady = false
                 lastAppCheckError = err.message ?: "reCAPTCHA token refresh failed."
-                Log.w(TAG, "Force-refresh App Check token failed: ${err.message}")
+                lastAppCheckStatus = "refresh_failed (${elapsed}ms): ${err.javaClass.simpleName}"
+                Log.w(TAG, "Force-refresh App Check token failed after ${elapsed}ms: ${err.message}")
                 if (cont.isActive) cont.resume(false)
             }
     } catch (e: Exception) {
         isAppCheckTokenReady = false
         lastAppCheckError = e.message ?: "reCAPTCHA token refresh threw."
+        lastAppCheckStatus = "refresh_threw: ${e.javaClass.simpleName}"
         Log.w(TAG, "Force-refresh App Check token threw", e)
         if (cont.isActive) cont.resume(false)
     }
