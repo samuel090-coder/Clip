@@ -237,7 +237,8 @@ class HighlightAiService {
         return parseHighlightsJson(
             jsonString = jsonString,
             maxDuration = safeDuration,
-            targetLength = safeTargetLength
+            targetLength = safeTargetLength,
+            requestedClipCount = clipCount
         )
     }
 
@@ -287,28 +288,23 @@ class HighlightAiService {
     private fun parseHighlightsJson(
         jsonString: String,
         maxDuration: Int,
-        targetLength: Int
+        targetLength: Int,
+        requestedClipCount: Int
     ): List<GeneratedHighlightDraft> {
         val root = JSONObject(jsonString)
         val array = root.getJSONArray("clips")
-        val results = mutableListOf<GeneratedHighlightDraft>()
+        val rawDrafts = mutableListOf<GeneratedHighlightDraft>()
 
         for (i in 0 until array.length()) {
             val obj = array.getJSONObject(i)
-            var start = obj.optInt("startSeconds", 0).coerceIn(0, (maxDuration - 5).coerceAtLeast(0))
-            var end = obj.optInt("endSeconds", start + targetLength).coerceIn(start + 1, maxDuration)
-            if (end - start < 5 && maxDuration >= 5) {
-                end = (start + targetLength).coerceAtMost(maxDuration)
-                if (end - start < 5) {
-                    start = (end - 5).coerceAtLeast(0)
-                }
-            }
+            val rawStart = obj.optInt("startSeconds", 0).coerceIn(0, (maxDuration - 1).coerceAtLeast(0))
+            val rawEnd = obj.optInt("endSeconds", rawStart + targetLength).coerceIn(rawStart + 1, maxDuration)
             val score = obj.optInt("highlightScore", 82).coerceIn(1, 99)
-            results.add(
+            rawDrafts.add(
                 GeneratedHighlightDraft(
                     title = obj.optString("title").ifBlank { "Highlight Clip ${i + 1}" },
-                    startSeconds = start,
-                    endSeconds = end,
+                    startSeconds = rawStart,
+                    endSeconds = rawEnd,
                     highlightScore = score,
                     highlightReason = obj.optString("highlightReason").ifBlank { "Strong visual and pacing moment." },
                     captionHook = obj.optString("captionHook").ifBlank { "Watch what happens next" },
@@ -317,9 +313,93 @@ class HighlightAiService {
             )
         }
 
-        if (results.isEmpty()) {
+        if (rawDrafts.isEmpty()) {
             throw IllegalStateException("No highlight clips could be parsed from AI output.")
         }
-        return results
+
+        // Enforce exact requested count, strict target duration, and distinct non-overlapping/staggered segments.
+        val count = requestedClipCount.coerceIn(1, 10)
+        val desiredLen = targetLength.coerceIn(5.coerceAtMost(maxDuration), maxDuration)
+        val maxStart = (maxDuration - desiredLen).coerceAtLeast(0)
+        val canBeStrictlyNonOverlapping = maxDuration >= count * desiredLen
+        val minSpacing = if (canBeStrictlyNonOverlapping) {
+            desiredLen
+        } else if (count > 1) {
+            (maxStart / (count - 1)).coerceAtLeast(1)
+        } else {
+            0
+        }
+
+        val usedStarts = mutableListOf<Int>()
+        val results = mutableListOf<GeneratedHighlightDraft>()
+
+        // Evenly spaced candidate anchors spanning [0, maxStart]
+        val anchors = List(count) { idx ->
+            if (count == 1 || maxStart == 0) 0
+            else ((idx.toLong() * maxStart) / (count - 1)).toInt()
+        }
+
+        for (i in 0 until count) {
+            val baseDraft = rawDrafts.getOrNull(i) ?: rawDrafts[i % rawDrafts.size].copy(
+                title = "Highlight Clip ${i + 1}",
+                highlightScore = (78 + (i * 3) % 18).coerceIn(72, 96)
+            )
+
+            // Normalize duration strictly to desiredLen unless the whole video is shorter.
+            var start = baseDraft.startSeconds.coerceIn(0, maxStart)
+            var end = (start + desiredLen).coerceAtMost(maxDuration)
+            if (end - start < desiredLen && maxDuration >= desiredLen) {
+                start = (end - desiredLen).coerceAtLeast(0)
+            }
+
+            // Detect duplicate or overly close/overlapping clip windows and relocate to an open slot.
+            val collides = usedStarts.any { existing ->
+                if (canBeStrictlyNonOverlapping) {
+                    start < existing + desiredLen && end > existing
+                } else {
+                    kotlin.math.abs(start - existing) < minSpacing.coerceAtMost(desiredLen)
+                }
+            }
+
+            if (collides) {
+                val anchorStart = pickBestAnchor(anchors, usedStarts, desiredLen, maxStart, canBeStrictlyNonOverlapping)
+                start = anchorStart
+                end = (start + desiredLen).coerceAtMost(maxDuration)
+            }
+
+            usedStarts.add(start)
+            results.add(
+                baseDraft.copy(
+                    startSeconds = start,
+                    endSeconds = end
+                )
+            )
+        }
+
+        return results.sortedBy { it.startSeconds }
+    }
+
+    private fun pickBestAnchor(
+        anchors: List<Int>,
+        usedStarts: List<Int>,
+        desiredLen: Int,
+        maxStart: Int,
+        strictNonOverlap: Boolean
+    ): Int {
+        if (maxStart == 0) return 0
+        // Pick the anchor with the greatest distance from all already-assigned clip start times.
+        val valid = anchors.filter { candidate ->
+            if (strictNonOverlap) {
+                usedStarts.none { existing ->
+                    candidate < existing + desiredLen && candidate + desiredLen > existing
+                }
+            } else {
+                true
+            }
+        }
+        val pool = if (valid.isNotEmpty()) valid else anchors
+        return pool.maxByOrNull { candidate ->
+            usedStarts.minOfOrNull { existing -> kotlin.math.abs(candidate - existing) } ?: Int.MAX_VALUE
+        } ?: 0
     }
 }

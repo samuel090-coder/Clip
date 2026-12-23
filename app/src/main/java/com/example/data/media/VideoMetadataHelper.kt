@@ -2,8 +2,11 @@ package com.example.data.media
 
 import android.content.Context
 import android.graphics.Bitmap
+import android.media.MediaExtractor
+import android.media.MediaFormat
 import android.media.MediaMetadataRetriever
 import android.net.Uri
+import android.provider.MediaStore
 import android.provider.OpenableColumns
 import android.util.Log
 import kotlinx.coroutines.Dispatchers
@@ -30,41 +33,137 @@ data class SampledKeyframe(
 )
 
 object VideoMetadataHelper {
+
+    /**
+     * Multi-strategy duration lookup so long Photo Picker / DocumentsProvider / HEVC videos
+     * never silently fall back to 0s or 15s:
+     * 1) MediaMetadataRetriever(context, uri)
+     * 2) MediaMetadataRetriever(fileDescriptor)
+     * 3) MediaStore.MediaColumns.DURATION query
+     * 4) MediaExtractor KEY_DURATION track probe
+     */
+    fun readDurationMs(context: Context, uri: Uri): Long {
+        // Strategy 1: Retriever via URI
+        run {
+            val retriever = MediaMetadataRetriever()
+            try {
+                retriever.setDataSource(context, uri)
+                val ms = retriever.extractMetadata(MediaMetadataRetriever.METADATA_KEY_DURATION)
+                    ?.toLongOrNull() ?: 0L
+                if (ms > 0L) return ms
+            } catch (e: Exception) {
+                Log.w(TAG, "MMR URI duration lookup failed for $uri", e)
+            } finally {
+                safeRelease(retriever)
+            }
+        }
+
+        // Strategy 2: Retriever via ParcelFileDescriptor (reliable for Scoped Storage / Photo Picker URIs)
+        run {
+            val retriever = MediaMetadataRetriever()
+            try {
+                context.contentResolver.openFileDescriptor(uri, "r")?.use { pfd ->
+                    retriever.setDataSource(pfd.fileDescriptor)
+                    val ms = retriever.extractMetadata(MediaMetadataRetriever.METADATA_KEY_DURATION)
+                        ?.toLongOrNull() ?: 0L
+                    if (ms > 0L) return ms
+                }
+            } catch (e: Exception) {
+                Log.w(TAG, "MMR FD duration lookup failed for $uri", e)
+            } finally {
+                safeRelease(retriever)
+            }
+        }
+
+        // Strategy 3: ContentResolver MediaStore DURATION column
+        run {
+            try {
+                context.contentResolver.query(
+                    uri,
+                    arrayOf(MediaStore.MediaColumns.DURATION),
+                    null,
+                    null,
+                    null
+                )?.use { cursor ->
+                    if (cursor.moveToFirst()) {
+                        val ms = cursor.getLong(0)
+                        if (ms > 0L) return ms
+                    }
+                }
+            } catch (e: Exception) {
+                Log.w(TAG, "MediaStore DURATION query failed for $uri", e)
+            }
+        }
+
+        // Strategy 4: MediaExtractor track duration probe
+        run {
+            val extractor = MediaExtractor()
+            try {
+                val set = try {
+                    extractor.setDataSource(context, uri, null)
+                    true
+                } catch (_: Exception) {
+                    false
+                }
+                if (!set) {
+                    context.contentResolver.openFileDescriptor(uri, "r")?.use { pfd ->
+                        extractor.setDataSource(pfd.fileDescriptor)
+                    }
+                }
+                var maxDurationUs = 0L
+                for (i in 0 until extractor.trackCount) {
+                    val format = extractor.getTrackFormat(i)
+                    if (format.containsKey(MediaFormat.KEY_DURATION)) {
+                        val durUs = format.getLong(MediaFormat.KEY_DURATION)
+                        if (durUs > maxDurationUs) maxDurationUs = durUs
+                    }
+                }
+                if (maxDurationUs > 0L) return maxDurationUs / 1000L
+            } catch (e: Exception) {
+                Log.w(TAG, "MediaExtractor duration probe failed for $uri", e)
+            } finally {
+                try {
+                    extractor.release()
+                } catch (_: Exception) {
+                }
+            }
+        }
+
+        return 0L
+    }
+
     suspend fun inspectVideo(context: Context, uri: Uri): LocalVideoInfo = withContext(Dispatchers.IO) {
         val displayName = resolveDisplayName(context, uri)
-        val retriever = MediaMetadataRetriever()
-        var durationSeconds = 0
+        val durationMs = readDurationMs(context, uri)
+        val durationSeconds = (durationMs / 1000L).toInt().coerceAtLeast(0)
         var width = 0
         var height = 0
         var thumbnailPath: String? = null
 
+        val retriever = MediaMetadataRetriever()
         try {
-            retriever.setDataSource(context, uri)
-            val durationMs = retriever.extractMetadata(
-                MediaMetadataRetriever.METADATA_KEY_DURATION
-            )?.toLongOrNull() ?: 0L
-            durationSeconds = (durationMs / 1000L).toInt().coerceAtLeast(1)
+            val loaded = setRetrieverDataSource(context, retriever, uri)
+            if (loaded) {
+                width = retriever.extractMetadata(
+                    MediaMetadataRetriever.METADATA_KEY_VIDEO_WIDTH
+                )?.toIntOrNull() ?: 0
+                height = retriever.extractMetadata(
+                    MediaMetadataRetriever.METADATA_KEY_VIDEO_HEIGHT
+                )?.toIntOrNull() ?: 0
 
-            width = retriever.extractMetadata(
-                MediaMetadataRetriever.METADATA_KEY_VIDEO_WIDTH
-            )?.toIntOrNull() ?: 0
-            height = retriever.extractMetadata(
-                MediaMetadataRetriever.METADATA_KEY_VIDEO_HEIGHT
-            )?.toIntOrNull() ?: 0
-
-            val frameTimeUs = (durationMs.coerceAtLeast(1000L) * 1000L) / 5L
-            val frame = retriever.getFrameAtTime(frameTimeUs, MediaMetadataRetriever.OPTION_CLOSEST_SYNC)
-                ?: retriever.getFrameAtTime(0L, MediaMetadataRetriever.OPTION_CLOSEST_SYNC)
-            if (frame != null) {
-                thumbnailPath = saveThumbnail(context, frame, "thumb_${System.currentTimeMillis()}.jpg")
+                val safeDurMs = durationMs.coerceAtLeast(1000L)
+                val frameTimeUs = (safeDurMs * 1000L) / 5L
+                val frame = retriever.getFrameAtTime(frameTimeUs, MediaMetadataRetriever.OPTION_CLOSEST_SYNC)
+                    ?: retriever.getFrameAtTime(0L, MediaMetadataRetriever.OPTION_CLOSEST_SYNC)
+                if (frame != null) {
+                    thumbnailPath = saveThumbnail(context, frame, "thumb_${System.currentTimeMillis()}.jpg")
+                    frame.recycle()
+                }
             }
         } catch (e: Exception) {
             Log.e(TAG, "Failed to inspect video metadata for $uri", e)
         } finally {
-            try {
-                retriever.release()
-            } catch (_: Exception) {
-            }
+            safeRelease(retriever)
         }
 
         LocalVideoInfo(
@@ -81,14 +180,16 @@ object VideoMetadataHelper {
         context: Context,
         uri: Uri,
         durationSeconds: Int,
-        maxFrames: Int = 6
+        maxFrames: Int = 8
     ): List<SampledKeyframe> = withContext(Dispatchers.IO) {
         val frames = mutableListOf<SampledKeyframe>()
         val retriever = MediaMetadataRetriever()
         try {
-            retriever.setDataSource(context, uri)
+            if (!setRetrieverDataSource(context, retriever, uri)) {
+                return@withContext frames
+            }
             val safeDuration = durationSeconds.coerceAtLeast(1)
-            val count = maxFrames.coerceIn(1, 6)
+            val count = maxFrames.coerceIn(1, 8)
             for (i in 0 until count) {
                 val fraction = (i + 0.5) / count.toDouble()
                 val second = (safeDuration * fraction).roundToInt().coerceIn(0, safeDuration - 1)
@@ -105,10 +206,7 @@ object VideoMetadataHelper {
         } catch (e: Exception) {
             Log.w(TAG, "Keyframe sampling stopped early for $uri", e)
         } finally {
-            try {
-                retriever.release()
-            } catch (_: Exception) {
-            }
+            safeRelease(retriever)
         }
         frames
     }
@@ -121,7 +219,7 @@ object VideoMetadataHelper {
     ): String? = withContext(Dispatchers.IO) {
         val retriever = MediaMetadataRetriever()
         try {
-            retriever.setDataSource(context, uri)
+            if (!setRetrieverDataSource(context, retriever, uri)) return@withContext null
             val frame = retriever.getFrameAtTime(
                 timestampSeconds.coerceAtLeast(0) * 1_000_000L,
                 MediaMetadataRetriever.OPTION_CLOSEST_SYNC
@@ -135,10 +233,37 @@ object VideoMetadataHelper {
             Log.w(TAG, "Could not extract frame at ${timestampSeconds}s", e)
             null
         } finally {
-            try {
-                retriever.release()
-            } catch (_: Exception) {
+            safeRelease(retriever)
+        }
+    }
+
+    private fun setRetrieverDataSource(
+        context: Context,
+        retriever: MediaMetadataRetriever,
+        uri: Uri
+    ): Boolean {
+        try {
+            retriever.setDataSource(context, uri)
+            return true
+        } catch (e: Exception) {
+            Log.w(TAG, "MMR URI setDataSource failed, trying FD for $uri", e)
+        }
+        return try {
+            val pfd = context.contentResolver.openFileDescriptor(uri, "r") ?: return false
+            pfd.use {
+                retriever.setDataSource(it.fileDescriptor)
             }
+            true
+        } catch (e: Exception) {
+            Log.w(TAG, "MMR FD setDataSource failed for $uri", e)
+            false
+        }
+    }
+
+    private fun safeRelease(retriever: MediaMetadataRetriever) {
+        try {
+            retriever.release()
+        } catch (_: Exception) {
         }
     }
 

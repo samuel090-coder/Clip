@@ -1,10 +1,15 @@
 package com.example
 
+import android.Manifest
+import android.content.Intent
+import android.os.Build
 import android.os.Bundle
 import androidx.activity.ComponentActivity
 import androidx.activity.SystemBarStyle
+import androidx.activity.compose.rememberLauncherForActivityResult
 import androidx.activity.compose.setContent
 import androidx.activity.enableEdgeToEdge
+import androidx.activity.result.contract.ActivityResultContracts
 import androidx.compose.foundation.layout.BoxWithConstraints
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.WindowInsets
@@ -29,16 +34,22 @@ import androidx.compose.material3.NavigationRailItemDefaults
 import androidx.compose.material3.Scaffold
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableStateOf
+import androidx.compose.runtime.remember
+import androidx.compose.runtime.setValue
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.toArgb
 import androidx.compose.ui.graphics.vector.ImageVector
+import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.platform.testTag
 import androidx.compose.ui.res.stringResource
 import androidx.compose.ui.unit.dp
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import androidx.lifecycle.viewmodel.compose.viewModel
+import com.example.notifications.ClipNotificationHelper
 import androidx.navigation.NavType
 import androidx.navigation.compose.NavHost
 import androidx.navigation.compose.composable
@@ -100,11 +111,15 @@ private val topLevelTabs = listOf(
 )
 
 class MainActivity : ComponentActivity() {
+    private var pendingProjectId by mutableStateOf<Long?>(null)
+
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
 
         // STEP 1: Configure Firebase App Check with launch intent before UI or Firebase operations.
         configureAppCheck(this, intent)
+        ClipNotificationHelper.ensureChannel(this)
+        pendingProjectId = extractProjectId(intent)
 
         enableEdgeToEdge(
             statusBarStyle = SystemBarStyle.dark(StudioBg.toArgb()),
@@ -113,16 +128,48 @@ class MainActivity : ComponentActivity() {
 
         setContent {
             ClipForgeTheme {
-                ClipForgeApp()
+                ClipForgeApp(
+                    pendingProjectId = pendingProjectId,
+                    onConsumePendingProject = { pendingProjectId = null }
+                )
             }
         }
+    }
+
+    override fun onNewIntent(intent: Intent) {
+        super.onNewIntent(intent)
+        setIntent(intent)
+        extractProjectId(intent)?.let { pendingProjectId = it }
+    }
+
+    override fun onStart() {
+        super.onStart()
+        ClipNotificationHelper.isAppInForeground = true
+    }
+
+    override fun onStop() {
+        ClipNotificationHelper.isAppInForeground = false
+        super.onStop()
+    }
+
+    private fun extractProjectId(intent: Intent?): Long? {
+        val id = intent?.getLongExtra(ClipNotificationHelper.EXTRA_OPEN_PROJECT_ID, -1L) ?: -1L
+        return id.takeIf { it > 0L }
     }
 }
 
 @Composable
 private fun ClipForgeApp(
+    pendingProjectId: Long? = null,
+    onConsumePendingProject: () -> Unit = {},
     viewModel: ClipForgeViewModel = viewModel()
 ) {
+    val context = LocalContext.current
+    val notificationPermissionLauncher = rememberLauncherForActivityResult(
+        contract = ActivityResultContracts.RequestPermission()
+    ) { _ ->
+        // Clipping proceeds regardless of whether notifications are allowed.
+    }
     val navController = rememberNavController()
     val backStackEntry by navController.currentBackStackEntryAsState()
     val currentRoute = backStackEntry?.destination?.route
@@ -164,6 +211,15 @@ private fun ClipForgeApp(
                     restoreState = false
                 }
             }
+        }
+    }
+
+    LaunchedEffect(pendingProjectId) {
+        val projectId = pendingProjectId
+        if (projectId != null) {
+            viewModel.filterByProject(projectId)
+            navigateToTab(Routes.LIBRARY)
+            onConsumePendingProject()
         }
     }
 
@@ -260,6 +316,11 @@ private fun ClipForgeApp(
                             onFitModeChanged = viewModel::onFitModeChanged,
                             onExportQualityChanged = viewModel::onExportQualityChanged,
                             onGenerateClick = {
+                                if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU &&
+                                    !ClipNotificationHelper.hasNotificationPermission(context)
+                                ) {
+                                    notificationPermissionLauncher.launch(Manifest.permission.POST_NOTIFICATIONS)
+                                }
                                 viewModel.startHighlightGeneration {
                                     navController.navigate(Routes.PROCESSING)
                                 }

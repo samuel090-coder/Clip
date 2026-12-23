@@ -279,18 +279,8 @@ object ClipExporter {
     }
 
     private fun readActualDurationMs(context: Context, uri: Uri): Long? {
-        val retriever = MediaMetadataRetriever()
-        return try {
-            retriever.setDataSource(context, uri)
-            retriever.extractMetadata(MediaMetadataRetriever.METADATA_KEY_DURATION)?.toLongOrNull()
-        } catch (_: Exception) {
-            null
-        } finally {
-            try {
-                retriever.release()
-            } catch (_: Exception) {
-            }
-        }
+        val ms = VideoMetadataHelper.readDurationMs(context, uri)
+        return ms.takeIf { it > 0L }
     }
 
     @OptIn(UnstableApi::class)

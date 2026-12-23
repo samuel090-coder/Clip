@@ -23,6 +23,7 @@ import com.example.data.media.SocialLinkUtils
 import com.example.data.media.SocialVideoMetadata
 import com.example.data.media.VideoMetadataHelper
 import com.example.data.media.YouTubeUtils
+import com.example.notifications.ClipNotificationHelper
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.TimeoutCancellationException
@@ -222,12 +223,22 @@ class ClipForgeViewModel(application: Application) : AndroidViewModel(applicatio
             _studioState.update { it.copy(isInspectingLocalVideo = true, validationError = null) }
             try {
                 val info = VideoMetadataHelper.inspectVideo(context, uri)
-                _studioState.update {
-                    it.copy(
-                        localVideo = info,
-                        sourceType = VideoSourceType.LOCAL,
-                        isInspectingLocalVideo = false
-                    )
+                if (info.durationSeconds <= 1) {
+                    _studioState.update {
+                        it.copy(
+                            localVideo = null,
+                            isInspectingLocalVideo = false,
+                            validationError = "Could not read this video's duration. Try picking it from Files/Gallery or re-exporting it as MP4."
+                        )
+                    }
+                } else {
+                    _studioState.update {
+                        it.copy(
+                            localVideo = info,
+                            sourceType = VideoSourceType.LOCAL,
+                            isInspectingLocalVideo = false
+                        )
+                    }
                 }
             } catch (e: Exception) {
                 Log.e(TAG, "Error inspecting picked video", e)
@@ -386,10 +397,13 @@ class ClipForgeViewModel(application: Application) : AndroidViewModel(applicatio
 
                 if (sourceType == VideoSourceType.LOCAL && state.localVideo != null) {
                     val lv = state.localVideo
+                    if (lv.durationSeconds <= 1) {
+                        throw IllegalStateException("Could not read this video's full length. Please re-select it from Files or Gallery.")
+                    }
                     resolvedTitle = lv.displayName
                     authorName = null
                     sourceUriOrUrl = lv.uri
-                    durationSeconds = lv.durationSeconds.coerceAtLeast(15)
+                    durationSeconds = lv.durationSeconds
                     baseThumbnailPath = lv.thumbnailPath
                     resolvedVideoId = null
 
@@ -400,11 +414,12 @@ class ClipForgeViewModel(application: Application) : AndroidViewModel(applicatio
                         sourceTitle = resolvedTitle,
                         requestedClipCount = state.clipCount
                     )
+                    val frameCount = if (durationSeconds >= 180) 8 else 6
                     keyframes = VideoMetadataHelper.sampleKeyframes(
                         context = context,
                         uri = Uri.parse(lv.uri),
                         durationSeconds = durationSeconds,
-                        maxFrames = 6
+                        maxFrames = frameCount
                     )
                 } else {
                     val rawUrl = state.youtubeUrlInput.trim()
@@ -531,11 +546,17 @@ class ClipForgeViewModel(application: Application) : AndroidViewModel(applicatio
                     generatedCount = drafts.size,
                     projectTitle = resolvedTitle
                 )
+                ClipNotificationHelper.showClipsReady(
+                    context = context,
+                    projectId = savedProjectId,
+                    projectTitle = resolvedTitle,
+                    clipCount = drafts.size
+                )
             } catch (e: TimeoutCancellationException) {
                 Log.e(TAG, "AI highlight detection timed out", e)
-                _processingState.value = ProcessingState.Error(
-                    "AI analysis timed out. Check your connection and try again."
-                )
+                val msg = "AI analysis timed out. Check your connection and try again."
+                _processingState.value = ProcessingState.Error(msg)
+                ClipNotificationHelper.showError(context, "ClipForge stopped", msg)
             } catch (e: CancellationException) {
                 _processingState.value = ProcessingState.Idle
                 throw e
@@ -549,6 +570,7 @@ class ClipForgeViewModel(application: Application) : AndroidViewModel(applicatio
                         ?: "Could not generate highlights right now. Please try again."
                 }
                 _processingState.value = ProcessingState.Error(friendlyMessage)
+                ClipNotificationHelper.showError(context, "Could not finish clipping", friendlyMessage)
             } finally {
                 keyframes.forEach { kf ->
                     if (!kf.bitmap.isRecycled) kf.bitmap.recycle()
@@ -715,14 +737,21 @@ class ClipForgeViewModel(application: Application) : AndroidViewModel(applicatio
                     isVideo = true
                 )
                 _editorMessage.value = "Saved ${result.appliedQualityLabel} to ${result.displayPath}"
+                ClipNotificationHelper.showExportDone(
+                    context = context,
+                    clipTitle = clip.title,
+                    displayPath = result.displayPath,
+                    outputUri = result.outputUri,
+                    isVideo = true
+                )
             } catch (e: CancellationException) {
                 _exportState.value = ExportState.Idle
                 throw e
             } catch (e: Exception) {
                 Log.e(TAG, "Clip export failed", e)
-                _exportState.value = ExportState.Error(
-                    e.localizedMessage ?: "Could not export this video clip."
-                )
+                val msg = e.localizedMessage ?: "Could not export this video clip."
+                _exportState.value = ExportState.Error(msg)
+                ClipNotificationHelper.showError(context, "MP4 export failed", msg)
             }
         }
     }
@@ -732,10 +761,14 @@ class ClipForgeViewModel(application: Application) : AndroidViewModel(applicatio
         viewModelScope.launch {
             try {
                 val info = VideoMetadataHelper.inspectVideo(context, uri)
+                if (info.durationSeconds <= 1) {
+                    _editorMessage.value = "Could not read this video's duration. Try picking an MP4 from Files."
+                    return@launch
+                }
                 repository.attachLocalVideoToClip(
                     clipId = clipId,
                     sourceUri = info.uri,
-                    durationSeconds = info.durationSeconds.coerceAtLeast(15),
+                    durationSeconds = info.durationSeconds,
                     thumbnailPath = info.thumbnailPath
                 )
                 _exportState.value = ExportState.Idle

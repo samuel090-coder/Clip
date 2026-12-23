@@ -91,6 +91,7 @@ import com.example.ui.theme.StudioSurfaceElevated
 import com.example.ui.theme.TimecodeTextStyle
 import com.example.viewmodel.StudioUiState
 import java.io.File
+import kotlin.math.roundToInt
 
 @Composable
 fun StudioScreen(
@@ -966,7 +967,7 @@ private fun AiSettingsCard(
                 }
                 Slider(
                     value = uiState.clipCount.toFloat(),
-                    onValueChange = { onClipCountChanged(it.toInt()) },
+                    onValueChange = { onClipCountChanged(it.roundToInt()) },
                     valueRange = 1f..10f,
                     steps = 8,
                     colors = SliderDefaults.colors(
