@@ -8,7 +8,7 @@ on:
   workflow_dispatch:
 
 jobs:
-  build-debug-apk:
+  build-release-apk:
     runs-on: ubuntu-latest
     timeout-minutes: 30
 
@@ -43,7 +43,7 @@ jobs:
             "$SDKMANAGER" --install "platform-tools" "platforms;android-36" "platforms;android-37" > /dev/null 2>&1 || true
           fi
 
-      - name: Ensure google-services.json is present
+      - name: Ensure google-services.json and App Check config are present
         env:
           GOOGLE_SERVICES_JSON: ${{ secrets.GOOGLE_SERVICES_JSON }}
         run: |
@@ -52,32 +52,46 @@ jobs:
             echo "Restored app/google-services.json from GitHub secret."
           fi
           if [ ! -f app/google-services.json ]; then
-            echo "ERROR: app/google-services.json is missing! Add it as a GitHub Actions secret named GOOGLE_SERVICES_JSON so Firebase initializes on device."
+            echo "ERROR: app/google-services.json is missing! Add it as a GitHub Actions secret named GOOGLE_SERVICES_JSON."
             exit 1
           fi
-          echo "google-services.json found. Checking package match..."
-          grep -o '"package_name"[[:space:]]*:[[:space:]]*"[^"]*"' app/google-services.json || true
+          if [ ! -f app/src/main/res/values/firebase_applet_config.xml ]; then
+            echo "ERROR: app/src/main/res/values/firebase_applet_config.xml is missing (required for reCAPTCHA App Check in release builds)."
+            exit 1
+          fi
+          grep -q "recaptcha_site_key" app/src/main/res/values/firebase_applet_config.xml || {
+            echo "ERROR: recaptcha_site_key not found in firebase_applet_config.xml!"
+            exit 1
+          }
+          echo "Firebase and reCAPTCHA App Check config verified."
 
       - name: Ensure Gradle wrapper is executable
         run: chmod +x gradlew
 
-      - name: Prepare CI debug keystore
+      - name: Prepare CI signing keystore with exact registered fingerprint
         run: |
-          if [ ! -f debug.keystore ]; then
-            if [ -f debug.keystore.base64 ]; then
-              base64 -d debug.keystore.base64 > debug.keystore
-            else
-              keytool -genkeypair -v \
-                -keystore debug.keystore \
-                -storepass android \
-                -alias androiddebugkey \
-                -keypass android \
-                -keyalg RSA \
-                -keysize 2048 \
-                -validity 10000 \
-                -dname "CN=Android Debug,O=Android,C=US"
-            fi
+          if [ -f debug.keystore.base64 ]; then
+            base64 -d debug.keystore.base64 > ci-release.jks
+            keytool -changealias \
+              -keystore ci-release.jks \
+              -alias androiddebugkey \
+              -destalias upload \
+              -storepass android \
+              -keypass android
+          else
+            keytool -genkeypair -v \
+              -keystore ci-release.jks \
+              -storepass android \
+              -alias upload \
+              -keypass android \
+              -keyalg RSA \
+              -keysize 2048 \
+              -validity 10000 \
+              -dname "CN=Android Debug,O=Android,C=US"
           fi
+          echo "KEYSTORE_PATH=$PWD/ci-release.jks" >> "$GITHUB_ENV"
+          echo "STORE_PASSWORD=android" >> "$GITHUB_ENV"
+          echo "KEY_PASSWORD=android" >> "$GITHUB_ENV"
 
       - name: Ensure .env file exists
         run: |
@@ -85,21 +99,21 @@ jobs:
             cp .env.example .env
           fi
 
-      - name: Build Debug APK
-        run: ./gradlew :app:assembleDebug --no-daemon --no-configuration-cache --stacktrace
+      - name: Build Release APK (uses reCAPTCHA App Check automatically)
+        run: ./gradlew :app:assembleRelease --no-daemon --no-configuration-cache --stacktrace
 
       - name: Verify Firebase config was generated into APK resources
         run: |
-          if [ ! -f app/build/generated/res/processDebugGoogleServices/values/values.xml ]; then
-            echo "ERROR: Firebase resources were not generated during build! Check app/google-services.json."
+          if [ ! -f app/build/generated/res/processReleaseGoogleServices/values/values.xml ]; then
+            echo "ERROR: Release Firebase resources were not generated! Check app/google-services.json."
             exit 1
           fi
-          echo "Firebase resources generated successfully."
+          echo "Release Firebase resources generated successfully."
 
-      - name: Upload ClipForge APK
+      - name: Upload ClipForge Release APK
         uses: actions/upload-artifact@v4
         with:
           name: ClipForge-APK
-          path: app/build/outputs/apk/debug/app-debug.apk
+          path: app/build/outputs/apk/release/app-release.apk
           if-no-files-found: error
           retention-days: 30
