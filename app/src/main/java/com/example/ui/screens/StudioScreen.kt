@@ -34,8 +34,8 @@ import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.automirrored.filled.ArrowForward
 import androidx.compose.material.icons.filled.Add
-import androidx.compose.material.icons.filled.AutoAwesome
 import androidx.compose.material.icons.filled.Close
+import androidx.compose.material.icons.filled.ContentCut
 import androidx.compose.material.icons.filled.Link
 import androidx.compose.material.icons.filled.PlayArrow
 import androidx.compose.material.icons.filled.Remove
@@ -50,8 +50,6 @@ import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.OutlinedButton
 import androidx.compose.material3.OutlinedTextField
 import androidx.compose.material3.OutlinedTextFieldDefaults
-import androidx.compose.material3.Slider
-import androidx.compose.material3.SliderDefaults
 import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
@@ -73,7 +71,6 @@ import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import coil.compose.AsyncImage
 import com.example.R
-import com.example.data.local.CaptionStyle
 import com.example.data.local.ClipAspectRatio
 import com.example.data.local.ExportQuality
 import com.example.data.local.ScreenFitMode
@@ -91,7 +88,6 @@ import com.example.ui.theme.StudioSurfaceElevated
 import com.example.ui.theme.TimecodeTextStyle
 import com.example.viewmodel.StudioUiState
 import java.io.File
-import kotlin.math.roundToInt
 
 @Composable
 fun StudioScreen(
@@ -104,14 +100,11 @@ fun StudioScreen(
     onFetchYouTubeInfo: () -> Unit,
     onYouTubeManualTitleChanged: (String) -> Unit,
     onYouTubeDurationChanged: (Int) -> Unit,
-    onContextNotesChanged: (String) -> Unit,
-    onClipCountChanged: (Int) -> Unit,
     onTargetDurationChanged: (Int) -> Unit,
-    onCaptionStyleChanged: (CaptionStyle) -> Unit,
     onAspectRatioChanged: (ClipAspectRatio) -> Unit,
     onFitModeChanged: (ScreenFitMode) -> Unit,
     onExportQualityChanged: (ExportQuality) -> Unit,
-    onGenerateClick: () -> Unit,
+    onSplitClick: () -> Unit,
     onOpenProjectInLibrary: (Long) -> Unit,
     onViewAllLibrary: () -> Unit,
     contentPadding: PaddingValues
@@ -192,51 +185,11 @@ fun StudioScreen(
                 }
             }
 
-            // Context Notes / Transcript Hints
+            // Split & Export Settings Card
             item {
-                Surface(
-                    shape = RoundedCornerShape(20.dp),
-                    color = StudioSurface,
-                    border = BorderStroke(1.dp, MaterialTheme.colorScheme.outlineVariant)
-                ) {
-                    Column(
-                        modifier = Modifier.padding(16.dp),
-                        verticalArrangement = Arrangement.spacedBy(8.dp)
-                    ) {
-                        Text(
-                            text = stringResource(R.string.video_context_label),
-                            style = MaterialTheme.typography.titleSmall
-                        )
-                        OutlinedTextField(
-                            value = uiState.contextNotes,
-                            onValueChange = onContextNotesChanged,
-                            placeholder = {
-                                Text(
-                                    text = stringResource(R.string.video_context_hint),
-                                    style = MaterialTheme.typography.bodyMedium.copy(
-                                        color = MaterialTheme.colorScheme.onSurfaceVariant
-                                    )
-                                )
-                            },
-                            minLines = 2,
-                            maxLines = 4,
-                            shape = RoundedCornerShape(14.dp),
-                            colors = studioTextFieldColors(),
-                            modifier = Modifier
-                                .fillMaxWidth()
-                                .testTag("context_notes_input")
-                        )
-                    }
-                }
-            }
-
-            // AI Generation Settings Card
-            item {
-                AiSettingsCard(
+                SplitSettingsCard(
                     uiState = uiState,
-                    onClipCountChanged = onClipCountChanged,
                     onTargetDurationChanged = onTargetDurationChanged,
-                    onCaptionStyleChanged = onCaptionStyleChanged,
                     onAspectRatioChanged = onAspectRatioChanged,
                     onFitModeChanged = onFitModeChanged,
                     onExportQualityChanged = onExportQualityChanged
@@ -264,11 +217,11 @@ fun StudioScreen(
                 }
             }
 
-            // Primary Generate CTA
+            // Primary Split CTA
             item {
-                GenerateGradientButton(
-                    clipCount = uiState.clipCount,
-                    onClick = onGenerateClick
+                SplitGradientButton(
+                    estimatedClipCount = uiState.estimatedClipCount,
+                    onClick = onSplitClick
                 )
             }
 
@@ -616,9 +569,9 @@ private fun LocalUploadCard(
                             )
                             Text(
                                 text = if (video.width > 0 && video.height > 0) {
-                                    "${video.width}×${video.height} • Ready for AI frame scan"
+                                    "${video.width}×${video.height} • Ready to split into ${uiState.estimatedClipCount} parts"
                                 } else {
-                                    "Ready for AI frame scan"
+                                    "Ready to split into ${uiState.estimatedClipCount} parts"
                                 },
                                 style = MaterialTheme.typography.bodySmall.copy(color = NeonMint)
                             )
@@ -844,7 +797,7 @@ private fun YouTubeLinkCard(
                     }
                 }
 
-                // Editable title + duration stepper for accurate AI timestamps
+                // Editable title + duration stepper for accurate clip timestamps
                 Row(
                     modifier = Modifier.fillMaxWidth(),
                     horizontalArrangement = Arrangement.spacedBy(10.dp),
@@ -890,7 +843,7 @@ private fun YouTubeLinkCard(
                 }
 
                 Text(
-                    text = "Note: ClipForge plays official ${platform.displayName} previews and uses AI to plan highlights and captions. It does not download or record copyrighted streams — attach your own video file to export MP4 clips.",
+                    text = "Note: ClipForge plays official ${platform.displayName} previews and splits the video timeline into equal sequential parts. It does not download copyrighted streams — attach your own video file to export MP4 clips.",
                     style = MaterialTheme.typography.bodySmall.copy(
                         color = MaterialTheme.colorScheme.onSurfaceVariant,
                         fontSize = 11.sp
@@ -902,16 +855,16 @@ private fun YouTubeLinkCard(
 }
 
 @Composable
-private fun AiSettingsCard(
+private fun SplitSettingsCard(
     uiState: StudioUiState,
-    onClipCountChanged: (Int) -> Unit,
     onTargetDurationChanged: (Int) -> Unit,
-    onCaptionStyleChanged: (CaptionStyle) -> Unit,
     onAspectRatioChanged: (ClipAspectRatio) -> Unit,
     onFitModeChanged: (ScreenFitMode) -> Unit,
     onExportQualityChanged: (ExportQuality) -> Unit
 ) {
     val (resW, resH) = uiState.aspectRatio.resolutionFor(uiState.exportQuality)
+    val durationSec = uiState.activeDurationSeconds
+    val estimatedParts = uiState.estimatedClipCount
     Surface(
         shape = RoundedCornerShape(22.dp),
         color = StudioSurface,
@@ -928,7 +881,7 @@ private fun AiSettingsCard(
                 horizontalArrangement = Arrangement.spacedBy(8.dp)
             ) {
                 Icon(
-                    imageVector = Icons.Filled.AutoAwesome,
+                    imageVector = Icons.Filled.ContentCut,
                     contentDescription = null,
                     tint = ElectricViolet,
                     modifier = Modifier.size(18.dp)
@@ -939,74 +892,52 @@ private fun AiSettingsCard(
                 )
             }
 
-            // Clip Count Slider
-            Column(verticalArrangement = Arrangement.spacedBy(4.dp)) {
-                Row(
-                    modifier = Modifier.fillMaxWidth(),
-                    horizontalArrangement = Arrangement.SpaceBetween,
-                    verticalAlignment = Alignment.CenterVertically
+            // Live output preview summary
+            if (durationSec > 0) {
+                Surface(
+                    shape = RoundedCornerShape(14.dp),
+                    color = ElectricViolet.copy(alpha = 0.16f),
+                    border = BorderStroke(1.dp, ElectricViolet.copy(alpha = 0.45f))
                 ) {
-                    Text(
-                        text = stringResource(R.string.clip_count_label),
-                        style = MaterialTheme.typography.labelLarge
-                    )
-                    Surface(
-                        shape = RoundedCornerShape(50),
-                        color = ElectricViolet.copy(alpha = 0.22f),
-                        border = BorderStroke(1.dp, ElectricViolet.copy(alpha = 0.5f))
+                    Row(
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .padding(horizontal = 14.dp, vertical = 10.dp),
+                        horizontalArrangement = Arrangement.SpaceBetween,
+                        verticalAlignment = Alignment.CenterVertically
                     ) {
-                        Text(
-                            text = if (uiState.clipCount == 1) "1 clip" else "${uiState.clipCount} clips",
-                            style = TimecodeTextStyle.copy(
-                                color = Color.White,
-                                fontWeight = FontWeight.Bold
-                            ),
-                            modifier = Modifier.padding(horizontal = 10.dp, vertical = 4.dp)
-                        )
+                        Column(modifier = Modifier.weight(1f)) {
+                            Text(
+                                text = "Output Preview",
+                                style = MaterialTheme.typography.labelSmall.copy(color = NeonMint)
+                            )
+                            Text(
+                                text = "${formatDurationBadge(durationSec)} video → $estimatedParts clip${if (estimatedParts == 1) "" else "s"}",
+                                style = MaterialTheme.typography.titleSmall.copy(color = Color.White)
+                            )
+                        }
+                        Surface(
+                            shape = RoundedCornerShape(50),
+                            color = NeonMint.copy(alpha = 0.18f),
+                            border = BorderStroke(1.dp, NeonMint.copy(alpha = 0.5f))
+                        ) {
+                            Text(
+                                text = "${uiState.targetDurationSeconds}s each",
+                                style = TimecodeTextStyle.copy(
+                                    color = NeonMint,
+                                    fontWeight = FontWeight.Bold
+                                ),
+                                modifier = Modifier.padding(horizontal = 10.dp, vertical = 4.dp)
+                            )
+                        }
                     }
                 }
-                Slider(
-                    value = uiState.clipCount.toFloat(),
-                    onValueChange = { onClipCountChanged(it.roundToInt()) },
-                    valueRange = 1f..10f,
-                    steps = 8,
-                    colors = SliderDefaults.colors(
-                        thumbColor = NeonMint,
-                        activeTrackColor = ElectricViolet,
-                        inactiveTrackColor = StudioSurfaceElevated
-                    ),
-                    modifier = Modifier.testTag("clip_count_slider")
-                )
             }
 
-            // Target Clip Length Chips
+            // Clip Length Chips
             Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
                 Text(
                     text = stringResource(R.string.clip_length_label),
-                    style = MaterialTheme.typography.labelLarge
-                )
-                Row(
-                    modifier = Modifier.fillMaxWidth(),
-                    horizontalArrangement = Arrangement.spacedBy(8.dp)
-                ) {
-                    listOf(30 to "30s", 60 to "1 min", 90 to "90s").forEach { (sec, label) ->
-                        StudioOptionChip(
-                            label = label,
-                            selected = uiState.targetDurationSeconds == sec,
-                            accent = NeonMint,
-                            onClick = { onTargetDurationChanged(sec) },
-                            modifier = Modifier
-                                .weight(1f)
-                                .testTag("duration_chip_$sec")
-                        )
-                    }
-                }
-            }
-
-            // Caption Style Chips
-            Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
-                Text(
-                    text = stringResource(R.string.caption_style_label),
                     style = MaterialTheme.typography.labelLarge
                 )
                 Row(
@@ -1015,12 +946,21 @@ private fun AiSettingsCard(
                         .horizontalScroll(rememberScrollState()),
                     horizontalArrangement = Arrangement.spacedBy(8.dp)
                 ) {
-                    CaptionStyle.entries.forEach { style ->
+                    listOf(
+                        15 to "15s",
+                        30 to "30s",
+                        45 to "45s",
+                        60 to "1 min",
+                        90 to "90s",
+                        120 to "2 min",
+                        180 to "3 min"
+                    ).forEach { (sec, label) ->
                         StudioOptionChip(
-                            label = style.displayName,
-                            selected = uiState.captionStyle == style,
-                            accent = ElectricViolet,
-                            onClick = { onCaptionStyleChanged(style) }
+                            label = label,
+                            selected = uiState.targetDurationSeconds == sec,
+                            accent = NeonMint,
+                            onClick = { onTargetDurationChanged(sec) },
+                            modifier = Modifier.testTag("duration_chip_$sec")
                         )
                     }
                 }
@@ -1155,8 +1095,8 @@ fun StudioOptionChip(
 }
 
 @Composable
-private fun GenerateGradientButton(
-    clipCount: Int,
+private fun SplitGradientButton(
+    estimatedClipCount: Int,
     onClick: () -> Unit
 ) {
     Box(
@@ -1178,13 +1118,17 @@ private fun GenerateGradientButton(
             horizontalArrangement = Arrangement.spacedBy(10.dp)
         ) {
             Icon(
-                imageVector = Icons.Filled.AutoAwesome,
+                imageVector = Icons.Filled.ContentCut,
                 contentDescription = null,
                 tint = Color(0xFF0B0B10),
                 modifier = Modifier.size(22.dp)
             )
             Text(
-                text = stringResource(R.string.generate_clips_cta, clipCount),
+                text = if (estimatedClipCount > 0) {
+                    stringResource(R.string.split_clips_cta, estimatedClipCount)
+                } else {
+                    stringResource(R.string.split_clips_cta_generic)
+                },
                 style = MaterialTheme.typography.titleMedium.copy(
                     color = Color(0xFF0B0B10),
                     fontWeight = FontWeight.ExtraBold

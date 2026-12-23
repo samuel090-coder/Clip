@@ -17,10 +17,10 @@ import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.navigationBars
 import androidx.compose.foundation.layout.safeDrawing
 import androidx.compose.material.icons.Icons
-import androidx.compose.material.icons.filled.AutoAwesome
+import androidx.compose.material.icons.filled.ContentCut
 import androidx.compose.material.icons.filled.Tune
 import androidx.compose.material.icons.filled.VideoLibrary
-import androidx.compose.material.icons.outlined.AutoAwesome
+import androidx.compose.material.icons.outlined.ContentCut
 import androidx.compose.material.icons.outlined.Tune
 import androidx.compose.material.icons.outlined.VideoLibrary
 import androidx.compose.material3.Icon
@@ -90,8 +90,8 @@ private val topLevelTabs = listOf(
     TopLevelTab(
         route = Routes.STUDIO,
         labelRes = R.string.nav_studio,
-        selectedIcon = Icons.Filled.AutoAwesome,
-        unselectedIcon = Icons.Outlined.AutoAwesome,
+        selectedIcon = Icons.Filled.ContentCut,
+        unselectedIcon = Icons.Outlined.ContentCut,
         testTag = "nav_studio"
     ),
     TopLevelTab(
@@ -116,8 +116,6 @@ class MainActivity : ComponentActivity() {
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
 
-        // STEP 1: Configure Firebase App Check with launch intent before UI or Firebase operations.
-        configureAppCheck(this, intent)
         ClipNotificationHelper.ensureChannel(this)
         pendingProjectId = extractProjectId(intent)
 
@@ -195,7 +193,6 @@ private fun ClipForgeApp(
     val selectedProjectFilterId by viewModel.selectedProjectFilterId.collectAsStateWithLifecycle()
     val presets by viewModel.presets.collectAsStateWithLifecycle()
     val exportState by viewModel.exportState.collectAsStateWithLifecycle()
-    val isRegeneratingCaption by viewModel.isRegeneratingCaption.collectAsStateWithLifecycle()
     val editorMessage by viewModel.editorMessage.collectAsStateWithLifecycle()
 
     val navigateToTab: (String) -> Unit = { route ->
@@ -316,15 +313,12 @@ private fun ClipForgeApp(
                             onFetchYouTubeInfo = viewModel::fetchYouTubeInfo,
                             onYouTubeManualTitleChanged = viewModel::onYouTubeManualTitleChanged,
                             onYouTubeDurationChanged = viewModel::onYouTubeDurationChanged,
-                            onContextNotesChanged = viewModel::onContextNotesChanged,
-                            onClipCountChanged = viewModel::onClipCountChanged,
                             onTargetDurationChanged = viewModel::onTargetDurationChanged,
-                            onCaptionStyleChanged = viewModel::onCaptionStyleChanged,
                             onAspectRatioChanged = viewModel::onAspectRatioChanged,
                             onFitModeChanged = viewModel::onFitModeChanged,
                             onExportQualityChanged = viewModel::onExportQualityChanged,
-                            onGenerateClick = {
-                                viewModel.startHighlightGeneration {
+                            onSplitClick = {
+                                viewModel.startVideoSplit {
                                     navController.navigate(Routes.PROCESSING)
                                 }
                             },
@@ -355,7 +349,7 @@ private fun ClipForgeApp(
                                 }
                             },
                             onCancel = {
-                                viewModel.cancelGeneration()
+                                viewModel.cancelProcessing()
                                 val popped = navController.popBackStack(Routes.STUDIO, inclusive = false)
                                 if (!popped) {
                                     navController.navigate(Routes.STUDIO) {
@@ -365,10 +359,7 @@ private fun ClipForgeApp(
                                 }
                             },
                             onRetry = {
-                                viewModel.startHighlightGeneration { }
-                            },
-                            onFastRetry = {
-                                viewModel.startHighlightGeneration(skipKeyframes = true) { }
+                                viewModel.startVideoSplit { }
                             }
                         )
                     }
@@ -384,11 +375,6 @@ private fun ClipForgeApp(
                             onFilterChanged = viewModel::onLibraryFilterChanged,
                             onClearProjectFilter = { viewModel.filterByProject(null) },
                             onDeleteProject = viewModel::deleteProject,
-                            onClipRemainingParts = { projectId ->
-                                viewModel.generateRemainingVideoClips(projectId) {
-                                    navController.navigate(Routes.PROCESSING)
-                                }
-                            },
                             onClipClick = { clipId ->
                                 navController.navigate(Routes.editor(clipId))
                             },
@@ -402,7 +388,6 @@ private fun ClipForgeApp(
                     composable(Routes.PRESETS) {
                         PresetsScreen(
                             presets = presets,
-                            onDefaultClipCountChanged = viewModel::updateDefaultClipCount,
                             onDefaultDurationChanged = viewModel::updateDefaultDuration,
                             onDefaultCaptionStyleChanged = viewModel::updateDefaultCaptionStyle,
                             onDefaultAspectRatioChanged = viewModel::updateDefaultAspectRatio,
@@ -421,12 +406,10 @@ private fun ClipForgeApp(
                         ClipEditorScreen(
                             clip = clip,
                             exportState = exportState,
-                            isRegeneratingCaption = isRegeneratingCaption,
                             editorMessage = editorMessage,
                             onBack = { navController.popBackStack() },
                             onToggleFavorite = viewModel::toggleFavorite,
                             onSaveEdits = viewModel::saveClipEdits,
-                            onRegenerateCaption = viewModel::regenerateCaption,
                             onExportClip = viewModel::exportLocalClip,
                             onAttachLocalVideo = viewModel::attachLocalVideoToClip,
                             onExportYouTubePlan = viewModel::exportYouTubePlan,

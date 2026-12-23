@@ -19,7 +19,6 @@ import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.filled.AspectRatio
-import androidx.compose.material.icons.filled.AutoAwesome
 import androidx.compose.material.icons.filled.CheckCircle
 import androidx.compose.material.icons.filled.ClosedCaption
 import androidx.compose.material.icons.filled.Timer
@@ -55,7 +54,6 @@ import com.example.viewmodel.CreatorPresetsState
 @Composable
 fun PresetsScreen(
     presets: CreatorPresetsState,
-    onDefaultClipCountChanged: (Int) -> Unit,
     onDefaultDurationChanged: (Int) -> Unit,
     onDefaultCaptionStyleChanged: (CaptionStyle) -> Unit,
     onDefaultAspectRatioChanged: (ClipAspectRatio) -> Unit,
@@ -136,7 +134,7 @@ fun PresetsScreen(
                 }
             }
 
-            // Default Count & Duration
+            // Default Clip Length
             item {
                 Surface(
                     shape = RoundedCornerShape(22.dp),
@@ -145,47 +143,27 @@ fun PresetsScreen(
                 ) {
                     Column(
                         modifier = Modifier.padding(16.dp),
-                        verticalArrangement = Arrangement.spacedBy(14.dp)
+                        verticalArrangement = Arrangement.spacedBy(12.dp)
                     ) {
                         Row(
-                            modifier = Modifier.fillMaxWidth(),
-                            horizontalArrangement = Arrangement.SpaceBetween,
-                            verticalAlignment = Alignment.CenterVertically
-                        ) {
-                            Row(
-                                verticalAlignment = Alignment.CenterVertically,
-                                horizontalArrangement = Arrangement.spacedBy(8.dp)
-                            ) {
-                                Icon(Icons.Filled.Timer, contentDescription = null, tint = ElectricViolet, modifier = Modifier.size(18.dp))
-                                Text("Default Clip Count", style = MaterialTheme.typography.titleSmall)
-                            }
-                            Text(
-                                text = "${presets.defaultClipCount} clips",
-                                style = TimecodeTextStyle.copy(color = NeonMint, fontWeight = FontWeight.Bold)
-                            )
-                        }
-                        Slider(
-                            value = presets.defaultClipCount.toFloat(),
-                            onValueChange = { onDefaultClipCountChanged(it.toInt()) },
-                            valueRange = 1f..10f,
-                            steps = 8,
-                            colors = SliderDefaults.colors(
-                                thumbColor = NeonMint,
-                                activeTrackColor = ElectricViolet,
-                                inactiveTrackColor = StudioSurfaceElevated
-                            )
-                        )
-                        Row(
-                            modifier = Modifier.fillMaxWidth(),
+                            verticalAlignment = Alignment.CenterVertically,
                             horizontalArrangement = Arrangement.spacedBy(8.dp)
                         ) {
-                            listOf(30 to "30s", 60 to "1 min", 90 to "90s").forEach { (sec, label) ->
+                            Icon(Icons.Filled.Timer, contentDescription = null, tint = ElectricViolet, modifier = Modifier.size(18.dp))
+                            Text("Default Clip Length", style = MaterialTheme.typography.titleSmall)
+                        }
+                        Row(
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .horizontalScroll(rememberScrollState()),
+                            horizontalArrangement = Arrangement.spacedBy(8.dp)
+                        ) {
+                            listOf(15 to "15s", 30 to "30s", 45 to "45s", 60 to "1 min", 90 to "90s", 120 to "2 min").forEach { (sec, label) ->
                                 StudioOptionChip(
                                     label = label,
                                     selected = presets.defaultDurationSeconds == sec,
                                     accent = NeonMint,
-                                    onClick = { onDefaultDurationChanged(sec) },
-                                    modifier = Modifier.weight(1f)
+                                    onClick = { onDefaultDurationChanged(sec) }
                                 )
                             }
                         }
@@ -284,8 +262,8 @@ fun PresetsScreen(
                             verticalAlignment = Alignment.CenterVertically,
                             horizontalArrangement = Arrangement.spacedBy(8.dp)
                         ) {
-                            Icon(Icons.Filled.AutoAwesome, contentDescription = null, tint = ElectricViolet, modifier = Modifier.size(18.dp))
-                            Text("Default AI Caption Style", style = MaterialTheme.typography.titleSmall)
+                            Icon(Icons.Filled.ClosedCaption, contentDescription = null, tint = ElectricViolet, modifier = Modifier.size(18.dp))
+                            Text("Default Label Style", style = MaterialTheme.typography.titleSmall)
                         }
                         CaptionStyle.entries.forEach { style ->
                             val selected = presets.defaultCaptionStyle == style

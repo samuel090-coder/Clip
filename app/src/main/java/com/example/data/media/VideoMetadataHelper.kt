@@ -237,6 +237,49 @@ object VideoMetadataHelper {
         }
     }
 
+    /**
+     * Reuses a single MediaMetadataRetriever to extract thumbnails for many sequential parts
+     * without reopening the video file for every clip.
+     */
+    suspend fun extractBatchThumbnails(
+        context: Context,
+        uri: Uri,
+        timestampsSeconds: List<Int>,
+        filePrefix: String,
+        onProgress: (done: Int, total: Int) -> Unit = { _, _ -> }
+    ): List<String?> = withContext(Dispatchers.IO) {
+        val results = MutableList<String?>(timestampsSeconds.size) { null }
+        val retriever = MediaMetadataRetriever()
+        try {
+            if (!setRetrieverDataSource(context, retriever, uri)) {
+                return@withContext results
+            }
+            val total = timestampsSeconds.size
+            timestampsSeconds.forEachIndexed { idx, sec ->
+                try {
+                    val frame = retriever.getFrameAtTime(
+                        sec.coerceAtLeast(0) * 1_000_000L,
+                        MediaMetadataRetriever.OPTION_CLOSEST_SYNC
+                    )
+                    if (frame != null) {
+                        results[idx] = saveThumbnail(context, frame, "${filePrefix}_${idx}_${sec}.jpg")
+                        frame.recycle()
+                    }
+                } catch (e: Exception) {
+                    Log.w(TAG, "Skipping thumbnail for part $idx at ${sec}s", e)
+                }
+                if (idx == total - 1 || idx % 3 == 0) {
+                    onProgress(idx + 1, total)
+                }
+            }
+        } catch (e: Exception) {
+            Log.w(TAG, "Batch thumbnail extraction stopped early for $uri", e)
+        } finally {
+            safeRelease(retriever)
+        }
+        results
+    }
+
     private fun setRetrieverDataSource(
         context: Context,
         retriever: MediaMetadataRetriever,

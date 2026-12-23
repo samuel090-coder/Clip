@@ -37,7 +37,7 @@ object ClipNotificationHelper {
                     "Clip Processing",
                     NotificationManager.IMPORTANCE_DEFAULT
                 ).apply {
-                    description = "Alerts when AI highlight clipping or MP4 exports finish"
+                    description = "Alerts when video splitting or MP4 exports finish"
                 }
                 manager.createNotificationChannel(channel)
             }
@@ -80,7 +80,7 @@ object ClipNotificationHelper {
         val notification = NotificationCompat.Builder(context, CHANNEL_ID)
             .setSmallIcon(R.mipmap.ic_launcher)
             .setContentTitle("ClipForge finished: $label")
-            .setContentText("Tap to open highlights for \"$projectTitle\"")
+            .setContentText("Tap to open clips for \"$projectTitle\"")
             .setPriority(NotificationCompat.PRIORITY_DEFAULT)
             .setAutoCancel(true)
             .setContentIntent(pendingIntent)

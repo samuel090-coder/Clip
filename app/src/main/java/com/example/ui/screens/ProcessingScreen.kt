@@ -18,19 +18,16 @@ import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
+import androidx.compose.foundation.layout.navigationBarsPadding
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.statusBarsPadding
-import androidx.compose.foundation.layout.navigationBarsPadding
 import androidx.compose.foundation.layout.widthIn
-import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
-import androidx.compose.foundation.verticalScroll
 import androidx.compose.material.icons.Icons
-import androidx.compose.material.icons.filled.AutoAwesome
 import androidx.compose.material.icons.filled.CheckCircle
-import androidx.compose.material.icons.filled.ContentCopy
+import androidx.compose.material.icons.filled.ContentCut
 import androidx.compose.material.icons.filled.ErrorOutline
 import androidx.compose.material3.Button
 import androidx.compose.material3.ButtonDefaults
@@ -49,18 +46,11 @@ import androidx.compose.ui.geometry.Offset
 import androidx.compose.ui.graphics.Brush
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.drawscope.Stroke
-import androidx.compose.runtime.mutableStateOf
-import androidx.compose.runtime.remember
-import androidx.compose.runtime.setValue
-import androidx.compose.ui.platform.LocalClipboardManager
 import androidx.compose.ui.platform.testTag
 import androidx.compose.ui.res.stringResource
-import androidx.compose.ui.text.AnnotatedString
-import androidx.compose.ui.text.font.FontFamily
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.unit.dp
-import androidx.compose.ui.unit.sp
 import com.example.R
 import com.example.ui.theme.ElectricViolet
 import com.example.ui.theme.NeonMint
@@ -74,9 +64,9 @@ import kotlin.math.cos
 import kotlin.math.sin
 
 private val processingSteps = listOf(
-    "Scan frames & source details",
-    "Detect top highlight moments",
-    "Craft custom AI captions",
+    "Read video duration & details",
+    "Slice into equal sequential parts",
+    "Create preview thumbnails",
     "Save clips to your library"
 )
 
@@ -85,8 +75,7 @@ fun ProcessingScreen(
     state: ProcessingState,
     onCompleted: (projectId: Long) -> Unit,
     onCancel: () -> Unit,
-    onRetry: () -> Unit,
-    onFastRetry: () -> Unit = {}
+    onRetry: () -> Unit
 ) {
     BackHandler {
         onCancel()
@@ -114,14 +103,13 @@ fun ProcessingScreen(
         Column(
             modifier = Modifier
                 .fillMaxWidth()
-                .widthIn(max = 460.dp)
-                .verticalScroll(rememberScrollState()),
+                .widthIn(max = 460.dp),
             horizontalAlignment = Alignment.CenterHorizontally,
-            verticalArrangement = Arrangement.spacedBy(20.dp)
+            verticalArrangement = Arrangement.spacedBy(24.dp)
         ) {
             when (state) {
                 is ProcessingState.Running -> {
-                    AiOrbitAnimation()
+                    SplitOrbitAnimation()
 
                     Column(
                         horizontalAlignment = Alignment.CenterHorizontally,
@@ -247,7 +235,7 @@ fun ProcessingScreen(
                         verticalArrangement = Arrangement.spacedBy(8.dp)
                     ) {
                         Text(
-                            text = "Could not forge clips",
+                            text = "Could not split video",
                             style = MaterialTheme.typography.headlineMedium,
                             textAlign = TextAlign.Center
                         )
@@ -284,82 +272,6 @@ fun ProcessingScreen(
                             Text(stringResource(R.string.processing_retry))
                         }
                     }
-                    if (state.showFastRetryOption) {
-                        Button(
-                            onClick = onFastRetry,
-                            shape = RoundedCornerShape(14.dp),
-                            colors = ButtonDefaults.buttonColors(
-                                containerColor = NeonMint,
-                                contentColor = Color(0xFF0B0B10)
-                            ),
-                            modifier = Modifier
-                                .fillMaxWidth()
-                                .height(48.dp)
-                                .testTag("fast_retry_processing_button")
-                        ) {
-                            Text(
-                                text = "Try Without Frames (Fast)",
-                                fontWeight = FontWeight.SemiBold
-                            )
-                        }
-                    }
-                    if (state.diagnosticDetails.isNotBlank()) {
-                        @Suppress("DEPRECATION")
-                        val clipboard = LocalClipboardManager.current
-                        var copied by remember(state.diagnosticDetails) { mutableStateOf(false) }
-                        Surface(
-                            shape = RoundedCornerShape(14.dp),
-                            color = StudioSurface,
-                            border = BorderStroke(1.dp, MaterialTheme.colorScheme.outlineVariant),
-                            modifier = Modifier.fillMaxWidth()
-                        ) {
-                            Column(
-                                modifier = Modifier.padding(12.dp),
-                                verticalArrangement = Arrangement.spacedBy(8.dp)
-                            ) {
-                                Row(
-                                    modifier = Modifier.fillMaxWidth(),
-                                    horizontalArrangement = Arrangement.SpaceBetween,
-                                    verticalAlignment = Alignment.CenterVertically
-                                ) {
-                                    Text(
-                                        text = "Diagnostic Details",
-                                        style = MaterialTheme.typography.labelMedium.copy(
-                                            color = NeonMint,
-                                            fontWeight = FontWeight.SemiBold
-                                        )
-                                    )
-                                    OutlinedButton(
-                                        onClick = {
-                                            clipboard.setText(AnnotatedString(state.diagnosticDetails))
-                                            copied = true
-                                        },
-                                        shape = RoundedCornerShape(10.dp),
-                                        modifier = Modifier
-                                            .height(48.dp)
-                                            .testTag("copy_diagnostics_button")
-                                    ) {
-                                        Icon(
-                                            imageVector = Icons.Filled.ContentCopy,
-                                            contentDescription = "Copy diagnostics",
-                                            modifier = Modifier.size(16.dp)
-                                        )
-                                        Spacer(Modifier.size(6.dp))
-                                        Text(if (copied) "Copied" else "Copy")
-                                    }
-                                }
-                                Text(
-                                    text = state.diagnosticDetails,
-                                    style = MaterialTheme.typography.bodySmall.copy(
-                                        color = MaterialTheme.colorScheme.onSurfaceVariant,
-                                        fontFamily = FontFamily.Monospace,
-                                        fontSize = 11.sp,
-                                        lineHeight = 15.sp
-                                    )
-                                )
-                            }
-                        }
-                    }
                 }
 
                 else -> {
@@ -371,13 +283,13 @@ fun ProcessingScreen(
 }
 
 @Composable
-private fun AiOrbitAnimation() {
+private fun SplitOrbitAnimation() {
     val transition = rememberInfiniteTransition(label = "orbit")
     val angle by transition.animateFloat(
         initialValue = 0f,
         targetValue = 360f,
         animationSpec = infiniteRepeatable(
-            animation = tween(durationMillis = 2800, easing = LinearEasing),
+            animation = tween(durationMillis = 2400, easing = LinearEasing),
             repeatMode = RepeatMode.Restart
         ),
         label = "angle"
@@ -386,7 +298,7 @@ private fun AiOrbitAnimation() {
         initialValue = 0.85f,
         targetValue = 1.08f,
         animationSpec = infiniteRepeatable(
-            animation = tween(durationMillis = 1200),
+            animation = tween(durationMillis = 1000),
             repeatMode = RepeatMode.Reverse
         ),
         label = "pulse"
@@ -442,10 +354,10 @@ private fun AiOrbitAnimation() {
             contentAlignment = Alignment.Center
         ) {
             Icon(
-                imageVector = Icons.Filled.AutoAwesome,
-                contentDescription = stringResource(R.string.cd_ai_spark),
+                imageVector = Icons.Filled.ContentCut,
+                contentDescription = "Splitting video",
                 tint = Color(0xFF0B0B10),
-                modifier = Modifier.size(30.dp)
+                modifier = Modifier.size(28.dp)
             )
         }
     }

@@ -2,16 +2,10 @@ package com.example.viewmodel
 
 import android.app.Application
 import android.content.Context
-import android.net.ConnectivityManager
-import android.net.NetworkCapabilities
 import android.net.Uri
 import android.util.Log
 import androidx.lifecycle.AndroidViewModel
 import androidx.lifecycle.viewModelScope
-import com.example.BuildConfig
-import com.example.data.ai.HighlightAiService
-import com.example.lastAppCheckError
-import com.example.snapshotAppCheckStatus
 import com.example.data.local.CaptionStyle
 import com.example.data.local.ClipAspectRatio
 import com.example.data.local.ClipForgeDatabase
@@ -23,7 +17,6 @@ import com.example.data.local.VideoProjectEntity
 import com.example.data.local.VideoSourceType
 import com.example.data.media.ClipExporter
 import com.example.data.media.LocalVideoInfo
-import com.example.data.media.SampledKeyframe
 import com.example.data.media.SocialLinkUtils
 import com.example.data.media.SocialVideoMetadata
 import com.example.data.media.VideoMetadataHelper
@@ -31,7 +24,6 @@ import com.example.data.media.YouTubeUtils
 import com.example.notifications.ClipNotificationHelper
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Job
-import kotlinx.coroutines.TimeoutCancellationException
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.SharingStarted
 import kotlinx.coroutines.flow.StateFlow
@@ -43,12 +35,13 @@ import kotlinx.coroutines.launch
 
 private const val TAG = "ClipForgeViewModel"
 private const val PREFS_NAME = "clipforge_prefs"
-private const val KEY_DEFAULT_COUNT = "default_clip_count"
 private const val KEY_DEFAULT_LENGTH = "default_clip_length"
 private const val KEY_DEFAULT_CAPTION_STYLE = "default_caption_style"
 private const val KEY_DEFAULT_ASPECT_RATIO = "default_aspect_ratio"
 private const val KEY_DEFAULT_FIT_MODE = "default_fit_mode"
 private const val KEY_DEFAULT_EXPORT_QUALITY = "default_export_quality"
+private const val MIN_REMAINDER_SECONDS = 5
+private const val MAX_SPLIT_PARTS = 240
 
 enum class LibraryFilter(val label: String) {
     ALL("All"),
@@ -56,18 +49,17 @@ enum class LibraryFilter(val label: String) {
     YOUTUBE("YouTube"),
     TIKTOK("TikTok"),
     FACEBOOK("Facebook"),
-    TOP_SCORE("Top Score"),
     SAVED("Saved")
 }
 
 sealed interface ProcessingState {
     data object Idle : ProcessingState
     data class Running(
-        val stepIndex: Int, // 0 = inspecting/sampling, 1 = AI analyzing, 2 = crafting captions, 3 = saving
+        val stepIndex: Int, // 0 = reading video, 1 = slicing parts, 2 = extracting thumbnails, 3 = saving
         val statusLabel: String,
         val detailLabel: String,
         val sourceTitle: String,
-        val requestedClipCount: Int
+        val totalParts: Int
     ) : ProcessingState
 
     data class Completed(
@@ -76,11 +68,7 @@ sealed interface ProcessingState {
         val projectTitle: String
     ) : ProcessingState
 
-    data class Error(
-        val message: String,
-        val showFastRetryOption: Boolean = false,
-        val diagnosticDetails: String = ""
-    ) : ProcessingState
+    data class Error(val message: String) : ProcessingState
 }
 
 sealed interface ExportState {
@@ -105,19 +93,26 @@ data class StudioUiState(
     val isFetchingYouTube: Boolean = false,
     val youtubeError: String? = null,
     val youtubeManualTitle: String = "",
-    val youtubeEstimatedMinutes: Int = 10,
-    val contextNotes: String = "",
-    val clipCount: Int = 3,
+    val youtubeEstimatedMinutes: Int = 30,
     val targetDurationSeconds: Int = 60,
     val captionStyle: CaptionStyle = CaptionStyle.PUNCHY_VIRAL,
     val aspectRatio: ClipAspectRatio = ClipAspectRatio.VERTICAL_9_16,
     val fitMode: ScreenFitMode = ScreenFitMode.FILL_CROP,
     val exportQuality: ExportQuality = ExportQuality.QUALITY_4K,
     val validationError: String? = null
-)
+) {
+    val activeDurationSeconds: Int
+        get() = if (sourceType == VideoSourceType.LOCAL) {
+            localVideo?.durationSeconds ?: 0
+        } else {
+            (youtubeEstimatedMinutes * 60).coerceAtLeast(60)
+        }
+
+    val estimatedClipCount: Int
+        get() = computeSplitSegments(activeDurationSeconds, targetDurationSeconds).size
+}
 
 data class CreatorPresetsState(
-    val defaultClipCount: Int = 3,
     val defaultDurationSeconds: Int = 60,
     val defaultCaptionStyle: CaptionStyle = CaptionStyle.PUNCHY_VIRAL,
     val defaultAspectRatio: ClipAspectRatio = ClipAspectRatio.VERTICAL_9_16,
@@ -125,14 +120,37 @@ data class CreatorPresetsState(
     val defaultExportQuality: ExportQuality = ExportQuality.QUALITY_4K
 )
 
+fun computeSplitSegments(
+    totalDurationSeconds: Int,
+    chunkSeconds: Int
+): List<Pair<Int, Int>> {
+    if (totalDurationSeconds <= 0) return emptyList()
+    val safeChunk = chunkSeconds.coerceIn(15, 180)
+    if (totalDurationSeconds <= safeChunk) {
+        return listOf(0 to totalDurationSeconds)
+    }
+
+    val segments = mutableListOf<Pair<Int, Int>>()
+    var start = 0
+    while (start < totalDurationSeconds && segments.size < MAX_SPLIT_PARTS) {
+        val remaining = totalDurationSeconds - start
+        if (remaining < MIN_REMAINDER_SECONDS && segments.isNotEmpty()) {
+            break
+        }
+        val end = (start + safeChunk).coerceAtMost(totalDurationSeconds)
+        segments.add(start to end)
+        start = end
+    }
+    return segments
+}
+
 class ClipForgeViewModel(application: Application) : AndroidViewModel(application) {
     private val prefs = application.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
     private val repository = ClipForgeRepository(
         ClipForgeDatabase.getInstance(application).clipForgeDao()
     )
-    private val aiService = HighlightAiService()
 
-    private var activeGenerationJob: Job? = null
+    private var activeSplitJob: Job? = null
     private var activeExportJob: Job? = null
 
     private val initialPresets = loadPresets()
@@ -141,7 +159,6 @@ class ClipForgeViewModel(application: Application) : AndroidViewModel(applicatio
 
     private val _studioState = MutableStateFlow(
         StudioUiState(
-            clipCount = initialPresets.defaultClipCount,
             targetDurationSeconds = initialPresets.defaultDurationSeconds,
             captionStyle = initialPresets.defaultCaptionStyle,
             aspectRatio = initialPresets.defaultAspectRatio,
@@ -166,9 +183,6 @@ class ClipForgeViewModel(application: Application) : AndroidViewModel(applicatio
     val allProjects: StateFlow<List<VideoProjectEntity>> = repository.allProjects
         .stateIn(viewModelScope, SharingStarted.WhileSubscribed(5000), emptyList())
 
-    val allClips: StateFlow<List<GeneratedClipEntity>> = repository.allClips
-        .stateIn(viewModelScope, SharingStarted.WhileSubscribed(5000), emptyList())
-
     val filteredClips: StateFlow<List<GeneratedClipEntity>> = combine(
         repository.allClips,
         _searchQuery,
@@ -184,7 +198,6 @@ class ClipForgeViewModel(application: Application) : AndroidViewModel(applicatio
                 LibraryFilter.YOUTUBE -> clip.sourceType == VideoSourceType.YOUTUBE.name
                 LibraryFilter.TIKTOK -> clip.sourceType == VideoSourceType.TIKTOK.name
                 LibraryFilter.FACEBOOK -> clip.sourceType == VideoSourceType.FACEBOOK.name
-                LibraryFilter.TOP_SCORE -> clip.highlightScore >= 85
                 LibraryFilter.SAVED -> clip.isFavorite
             }
             val matchesQuery = q.isEmpty() ||
@@ -193,20 +206,14 @@ class ClipForgeViewModel(application: Application) : AndroidViewModel(applicatio
                 clip.captionHook.lowercase().contains(q) ||
                 clip.projectTitle.lowercase().contains(q)
             matchesProject && matchesFilter && matchesQuery
-        }.let { filtered ->
-            if (filter == LibraryFilter.TOP_SCORE) {
-                filtered.sortedByDescending { it.highlightScore }
-            } else {
-                filtered
-            }
-        }
+        }.sortedWith(
+            compareByDescending<GeneratedClipEntity> { it.projectId }
+                .thenBy { it.startSeconds }
+        )
     }.stateIn(viewModelScope, SharingStarted.WhileSubscribed(5000), emptyList())
 
     private val _exportState = MutableStateFlow<ExportState>(ExportState.Idle)
     val exportState: StateFlow<ExportState> = _exportState.asStateFlow()
-
-    private val _isRegeneratingCaption = MutableStateFlow(false)
-    val isRegeneratingCaption: StateFlow<Boolean> = _isRegeneratingCaption.asStateFlow()
 
     private val _editorMessage = MutableStateFlow<String?>(null)
     val editorMessage: StateFlow<String?> = _editorMessage.asStateFlow()
@@ -295,6 +302,22 @@ class ClipForgeViewModel(application: Application) : AndroidViewModel(applicatio
         _studioState.update { it.copy(youtubeEstimatedMinutes = minutes.coerceIn(1, 240)) }
     }
 
+    fun onTargetDurationChanged(seconds: Int) {
+        _studioState.update { it.copy(targetDurationSeconds = seconds.coerceIn(15, 180)) }
+    }
+
+    fun onAspectRatioChanged(ratio: ClipAspectRatio) {
+        _studioState.update { it.copy(aspectRatio = ratio) }
+    }
+
+    fun onFitModeChanged(mode: ScreenFitMode) {
+        _studioState.update { it.copy(fitMode = mode) }
+    }
+
+    fun onExportQualityChanged(quality: ExportQuality) {
+        _studioState.update { it.copy(exportQuality = quality) }
+    }
+
     fun fetchYouTubeInfo() {
         val state = _studioState.value
         val url = state.youtubeUrlInput.trim()
@@ -341,38 +364,11 @@ class ClipForgeViewModel(application: Application) : AndroidViewModel(applicatio
         }
     }
 
-    fun onContextNotesChanged(notes: String) {
-        _studioState.update { it.copy(contextNotes = notes) }
-    }
-
-    fun onClipCountChanged(count: Int) {
-        _studioState.update { it.copy(clipCount = count.coerceIn(1, 10)) }
-    }
-
-    fun onTargetDurationChanged(seconds: Int) {
-        _studioState.update { it.copy(targetDurationSeconds = seconds.coerceIn(15, 180)) }
-    }
-
-    fun onCaptionStyleChanged(style: CaptionStyle) {
-        _studioState.update { it.copy(captionStyle = style) }
-    }
-
-    fun onAspectRatioChanged(ratio: ClipAspectRatio) {
-        _studioState.update { it.copy(aspectRatio = ratio) }
-    }
-
-    fun onFitModeChanged(mode: ScreenFitMode) {
-        _studioState.update { it.copy(fitMode = mode) }
-    }
-
-    fun onExportQualityChanged(quality: ExportQuality) {
-        _studioState.update { it.copy(exportQuality = quality) }
-    }
-
-    fun startHighlightGeneration(
-        skipKeyframes: Boolean = false,
-        onNavigateToProcessing: () -> Unit
-    ) {
+    /**
+     * Splits the full video duration into sequential equal-length clips offline (zero AI / zero API).
+     * Example: 30-minute video with 1-minute clip length -> 30 clips (0:00-1:00 ... 29:00-30:00).
+     */
+    fun startVideoSplit(onNavigateToProcessing: () -> Unit) {
         val state = _studioState.value
         val hasValidLocal = state.sourceType == VideoSourceType.LOCAL && state.localVideo != null
         val linkPlatform = if (state.sourceType.isLinkSource) state.sourceType else null
@@ -394,12 +390,9 @@ class ClipForgeViewModel(application: Application) : AndroidViewModel(applicatio
         _studioState.update { it.copy(validationError = null) }
         onNavigateToProcessing()
 
-        activeGenerationJob?.cancel()
-        activeGenerationJob = viewModelScope.launch {
+        activeSplitJob?.cancel()
+        activeSplitJob = viewModelScope.launch {
             val context = getApplication<Application>()
-            var keyframes: List<SampledKeyframe> = emptyList()
-            var samplingMs = 0L
-            var videoDurationLog = 0
             try {
                 val sourceType = state.sourceType
                 val resolvedTitle: String
@@ -418,28 +411,8 @@ class ClipForgeViewModel(application: Application) : AndroidViewModel(applicatio
                     authorName = null
                     sourceUriOrUrl = lv.uri
                     durationSeconds = lv.durationSeconds
-                    videoDurationLog = durationSeconds
                     baseThumbnailPath = lv.thumbnailPath
                     resolvedVideoId = null
-
-                    if (!skipKeyframes) {
-                        _processingState.value = ProcessingState.Running(
-                            stepIndex = 0,
-                            statusLabel = "Scanning video frames",
-                            detailLabel = "Sampling lightweight key moments for visual AI analysis…",
-                            sourceTitle = resolvedTitle,
-                            requestedClipCount = state.clipCount
-                        )
-                        val tSample = System.currentTimeMillis()
-                        val frameCount = if (durationSeconds >= 180) 5 else 4
-                        keyframes = VideoMetadataHelper.sampleKeyframes(
-                            context = context,
-                            uri = Uri.parse(lv.uri),
-                            durationSeconds = durationSeconds,
-                            maxFrames = frameCount
-                        )
-                        samplingMs = System.currentTimeMillis() - tSample
-                    }
                 } else {
                     val rawUrl = state.youtubeUrlInput.trim()
                     val extractedId = SocialLinkUtils.extractVideoId(sourceType, rawUrl)
@@ -447,10 +420,10 @@ class ClipForgeViewModel(application: Application) : AndroidViewModel(applicatio
                     if (fetchedMeta == null && sourceType != VideoSourceType.FACEBOOK) {
                         _processingState.value = ProcessingState.Running(
                             stepIndex = 0,
-                            statusLabel = "Fetching ${sourceType.displayName} details",
-                            detailLabel = "Reading title and creator info from ${sourceType.displayName}…",
+                            statusLabel = "Reading ${sourceType.displayName} details",
+                            detailLabel = "Fetching video title and thumbnail…",
                             sourceTitle = state.youtubeManualTitle.ifBlank { "${sourceType.displayName} Video" },
-                            requestedClipCount = state.clipCount
+                            totalParts = 0
                         )
                         fetchedMeta = SocialLinkUtils.fetchMetadata(sourceType, rawUrl).getOrNull()
                     }
@@ -470,65 +443,55 @@ class ClipForgeViewModel(application: Application) : AndroidViewModel(applicatio
                         }
                 }
 
+                val chunkSeconds = state.targetDurationSeconds.coerceIn(15, 180)
+                val segments = computeSplitSegments(durationSeconds, chunkSeconds)
+                if (segments.isEmpty()) {
+                    throw IllegalStateException("Video duration is too short to split.")
+                }
+
                 _processingState.value = ProcessingState.Running(
                     stepIndex = 1,
-                    statusLabel = "Detecting top highlights",
-                    detailLabel = "Gemini is finding ${state.clipCount} standout ~${state.targetDurationSeconds}s moments…",
+                    statusLabel = "Slicing into ${segments.size} parts",
+                    detailLabel = "Creating sequential ${formatShortDuration(chunkSeconds)} clips covering the full video…",
                     sourceTitle = resolvedTitle,
-                    requestedClipCount = state.clipCount
+                    totalParts = segments.size
                 )
 
-                val drafts = aiService.detectHighlights(
-                    sourceType = sourceType.name,
-                    videoTitle = resolvedTitle,
-                    authorName = authorName,
-                    durationSeconds = durationSeconds,
-                    requestedClipCount = state.clipCount,
-                    targetClipLengthSeconds = state.targetDurationSeconds,
-                    captionStyle = state.captionStyle,
-                    contextNotes = state.contextNotes,
-                    keyframes = keyframes,
-                    preferFastModel = skipKeyframes,
-                    onStatus = { statusText ->
-                        _processingState.value = ProcessingState.Running(
-                            stepIndex = 1,
-                            statusLabel = "Detecting top highlights",
-                            detailLabel = statusText,
-                            sourceTitle = resolvedTitle,
-                            requestedClipCount = state.clipCount
-                        )
-                    }
-                )
-
-                _processingState.value = ProcessingState.Running(
-                    stepIndex = 2,
-                    statusLabel = "Tailoring custom captions",
-                    detailLabel = "Polishing ${state.captionStyle.displayName} hooks and clip thumbnails…",
-                    sourceTitle = resolvedTitle,
-                    requestedClipCount = drafts.size
-                )
-
-                val clipThumbnails = if (sourceType == VideoSourceType.LOCAL && state.localVideo != null) {
+                val clipThumbnails: List<String?> = if (sourceType == VideoSourceType.LOCAL && state.localVideo != null) {
                     val uri = Uri.parse(state.localVideo.uri)
-                    val prefix = "clip_${System.currentTimeMillis()}"
-                    drafts.mapIndexed { idx, draft ->
-                        VideoMetadataHelper.extractFrameThumbnail(
-                            context = context,
-                            uri = uri,
-                            timestampSeconds = draft.startSeconds,
-                            filePrefix = "${prefix}_$idx"
-                        ) ?: baseThumbnailPath
-                    }
+                    val prefix = "part_${System.currentTimeMillis()}"
+                    _processingState.value = ProcessingState.Running(
+                        stepIndex = 2,
+                        statusLabel = "Creating clip thumbnails",
+                        detailLabel = "0 of ${segments.size} previews ready…",
+                        sourceTitle = resolvedTitle,
+                        totalParts = segments.size
+                    )
+                    VideoMetadataHelper.extractBatchThumbnails(
+                        context = context,
+                        uri = uri,
+                        timestampsSeconds = segments.map { it.first },
+                        filePrefix = prefix,
+                        onProgress = { done, total ->
+                            _processingState.value = ProcessingState.Running(
+                                stepIndex = 2,
+                                statusLabel = "Creating clip thumbnails",
+                                detailLabel = "$done of $total previews ready…",
+                                sourceTitle = resolvedTitle,
+                                totalParts = total
+                            )
+                        }
+                    ).map { it ?: baseThumbnailPath }
                 } else {
-                    drafts.map { baseThumbnailPath }
+                    List(segments.size) { baseThumbnailPath }
                 }
 
                 _processingState.value = ProcessingState.Running(
                     stepIndex = 3,
                     statusLabel = "Saving to Clip Library",
-                    detailLabel = "Preparing your clips for trimming and caption editing…",
+                    detailLabel = "Saving all ${segments.size} parts to your library…",
                     sourceTitle = resolvedTitle,
-                    requestedClipCount = drafts.size
+                    totalParts = segments.size
                 )
 
                 val project = VideoProjectEntity(
@@ -539,14 +502,17 @@ class ClipForgeViewModel(application: Application) : AndroidViewModel(applicatio
                     authorName = authorName,
                     durationSeconds = durationSeconds,
                     thumbnailPath = baseThumbnailPath,
-                    contextNotes = state.contextNotes.trim(),
-                    requestedClipCount = state.clipCount,
-                    targetDurationSeconds = state.targetDurationSeconds,
+                    contextNotes = "",
+                    requestedClipCount = segments.size,
+                    targetDurationSeconds = chunkSeconds,
                     captionStyle = state.captionStyle.name
                 )
 
+                val totalParts = segments.size
                 val savedProjectId = repository.saveProjectWithClips(project) { projectId ->
-                    drafts.mapIndexed { idx, draft ->
+                    segments.mapIndexed { idx, (startSec, endSec) ->
+                        val partNum = idx + 1
+                        val rangeLabel = "${formatClock(startSec)} – ${formatClock(endSec)}"
                         GeneratedClipEntity(
                             projectId = projectId,
                             sourceType = sourceType.name,
@@ -554,13 +520,13 @@ class ClipForgeViewModel(application: Application) : AndroidViewModel(applicatio
                             youtubeVideoId = resolvedVideoId,
                             projectTitle = resolvedTitle,
                             projectDurationSeconds = durationSeconds,
-                            title = draft.title,
-                            startSeconds = draft.startSeconds,
-                            endSeconds = draft.endSeconds,
-                            highlightScore = draft.highlightScore,
-                            highlightReason = draft.highlightReason,
-                            captionHook = draft.captionHook,
-                            captionText = draft.captionText,
+                            title = "Part $partNum of $totalParts — $resolvedTitle".take(80),
+                            startSeconds = startSec,
+                            endSeconds = endSec,
+                            highlightScore = 0,
+                            highlightReason = "Auto-split part $partNum ($rangeLabel)",
+                            captionHook = "Part $partNum / $totalParts",
+                            captionText = "Part $partNum of $totalParts ($rangeLabel) — $resolvedTitle #Part$partNum",
                             captionStyle = state.captionStyle.name,
                             aspectRatio = state.aspectRatio.name,
                             fitMode = state.fitMode.name,
@@ -572,274 +538,31 @@ class ClipForgeViewModel(application: Application) : AndroidViewModel(applicatio
 
                 _processingState.value = ProcessingState.Completed(
                     projectId = savedProjectId,
-                    generatedCount = drafts.size,
+                    generatedCount = totalParts,
                     projectTitle = resolvedTitle
                 )
                 ClipNotificationHelper.showClipsReady(
                     context = context,
                     projectId = savedProjectId,
                     projectTitle = resolvedTitle,
-                    clipCount = drafts.size
-                )
-            } catch (e: TimeoutCancellationException) {
-                val diag = buildDiagnosticsReport(
-                    context = context,
-                    sourceType = state.sourceType.name,
-                    durationSeconds = if (videoDurationLog > 0) videoDurationLog else state.youtubeEstimatedMinutes * 60,
-                    clipCount = state.clipCount,
-                    targetLength = state.targetDurationSeconds,
-                    frameCount = keyframes.size,
-                    samplingMs = samplingMs,
-                    skipKeyframes = skipKeyframes,
-                    errorSummary = "TimeoutCancellationException"
-                )
-                Log.e(TAG, "AI highlight detection timed out\n$diag", e)
-                val isOnline = hasActiveNetwork(context)
-                val appCheckErr = lastAppCheckError
-                val hadFrames = state.sourceType == VideoSourceType.LOCAL && !skipKeyframes && keyframes.isNotEmpty()
-                val msg = when {
-                    !isOnline ->
-                        "No active internet connection detected. Turn on Wi-Fi or mobile data and try again."
-                    !appCheckErr.isNullOrBlank() ->
-                        "Your phone is online, but App Check security verification failed/stalled: $appCheckErr. Tap Try Again (or clear app data if you upgraded from a debug build)."
-                    hadFrames ->
-                        "Your phone is online, but the AI request timed out after 60s (uploaded ~${aiService.lastPayloadKb} KB of video frames). Tap \"Try Without Frames (Fast)\" below to generate immediately using video details."
-                    else ->
-                        "Your phone is online, but the AI server took longer than 60s to reply (stage: ${aiService.lastFailureStage.ifBlank { "unknown" }}). Please wait a moment and tap Try Again."
-                }
-                _processingState.value = ProcessingState.Error(
-                    message = msg,
-                    showFastRetryOption = hadFrames,
-                    diagnosticDetails = diag
-                )
-                ClipNotificationHelper.showError(context, "ClipForge stopped", msg)
-            } catch (e: CancellationException) {
-                _processingState.value = ProcessingState.Idle
-                throw e
-            } catch (e: Exception) {
-                val diag = buildDiagnosticsReport(
-                    context = context,
-                    sourceType = state.sourceType.name,
-                    durationSeconds = if (videoDurationLog > 0) videoDurationLog else state.youtubeEstimatedMinutes * 60,
-                    clipCount = state.clipCount,
-                    targetLength = state.targetDurationSeconds,
-                    frameCount = keyframes.size,
-                    samplingMs = samplingMs,
-                    skipKeyframes = skipKeyframes,
-                    errorSummary = "${e.javaClass.simpleName}: ${e.localizedMessage.orEmpty().take(160)}"
-                )
-                Log.e(TAG, "Failed to generate highlights\n$diag", e)
-                val rawMessage = e.localizedMessage.orEmpty()
-                val friendlyMessage = when {
-                    rawMessage.contains("Default FirebaseApp is not initialized", ignoreCase = true) ->
-                        "Firebase isn't configured in this APK build (missing google-services.json). Rebuild the APK with app/google-services.json included."
-                    rawMessage.contains("App Check", ignoreCase = true) || rawMessage.contains("token is invalid", ignoreCase = true) ->
-                        "Firebase App Check rejected the token even after refreshing. Check your internet connection, clear app data if you upgraded from a debug APK, and make sure this release APK was built from GitHub Actions with firebase_applet_config.xml."
-                    else ->
-                        rawMessage.takeIf { it.isNotBlank() }
-                            ?: "Could not generate highlights right now. Please try again."
-                }
-                _processingState.value = ProcessingState.Error(
-                    message = friendlyMessage,
-                    showFastRetryOption = state.sourceType == VideoSourceType.LOCAL && !skipKeyframes,
-                    diagnosticDetails = diag
-                )
-                ClipNotificationHelper.showError(context, "Could not finish clipping", friendlyMessage)
-            } finally {
-                keyframes.forEach { kf ->
-                    if (!kf.bitmap.isRecycled) kf.bitmap.recycle()
-                }
-            }
-        }
-    }
-
-    /**
-     * Slices every uncovered part of a project's full video into sequential 1-minute clips
-     * apart from the clips that were already generated, adds AI hooks/captions, and saves them
-     * into the same project.
-     */
-    fun generateRemainingVideoClips(
-        projectId: Long,
-        chunkSeconds: Int = 60,
-        onNavigateToProcessing: () -> Unit
-    ) {
-        val context = getApplication<Application>()
-        onNavigateToProcessing()
-
-        activeGenerationJob?.cancel()
-        activeGenerationJob = viewModelScope.launch {
-            try {
-                val project = repository.getProject(projectId)
-                    ?: throw IllegalStateException("Project not found.")
-                val existingClips = repository.getClipsForProject(projectId)
-                val totalDuration = project.durationSeconds.coerceAtLeast(15)
-                val uncoveredSegments = computeUncoveredSegments(
-                    totalDurationSeconds = totalDuration,
-                    existingRanges = existingClips.map { it.startSeconds to it.endSeconds },
-                    chunkSeconds = chunkSeconds
-                ).take(60) // Cap at 60 extra 1-minute parts per run to keep memory/time fast.
-
-                if (uncoveredSegments.isEmpty()) {
-                    _processingState.value = ProcessingState.Completed(
-                        projectId = projectId,
-                        generatedCount = 0,
-                        projectTitle = project.title
-                    )
-                    return@launch
-                }
-
-                val style = CaptionStyle.entries.firstOrNull { it.name == project.captionStyle }
-                    ?: CaptionStyle.PUNCHY_VIRAL
-                val sampleClip = existingClips.firstOrNull()
-                val aspectRatio = sampleClip?.aspectRatio ?: _studioState.value.aspectRatio.name
-                val fitMode = sampleClip?.fitMode ?: _studioState.value.fitMode.name
-                val exportQuality = sampleClip?.exportQuality ?: _studioState.value.exportQuality.name
-
-                _processingState.value = ProcessingState.Running(
-                    stepIndex = 1,
-                    statusLabel = "Clipping remaining video",
-                    detailLabel = "Creating ${uncoveredSegments.size} new 1-minute clips covering all remaining parts…",
-                    sourceTitle = project.title,
-                    requestedClipCount = uncoveredSegments.size
-                )
-
-                val drafts = aiService.labelRemainingSegments(
-                    videoTitle = project.title,
-                    sourceType = project.sourceType,
-                    captionStyle = style,
-                    segments = uncoveredSegments,
-                    partOffset = existingClips.size
-                )
-
-                _processingState.value = ProcessingState.Running(
-                    stepIndex = 2,
-                    statusLabel = "Extracting clip thumbnails",
-                    detailLabel = "Preparing previews for ${drafts.size} full-video parts…",
-                    sourceTitle = project.title,
-                    requestedClipCount = drafts.size
-                )
-
-                val isLocal = project.sourceType == VideoSourceType.LOCAL.name
-                val prefix = "part_${projectId}_${System.currentTimeMillis()}"
-                val thumbnails = if (isLocal) {
-                    val uri = Uri.parse(project.sourceUriOrUrl)
-                    drafts.mapIndexed { idx, draft ->
-                        VideoMetadataHelper.extractFrameThumbnail(
-                            context = context,
-                            uri = uri,
-                            timestampSeconds = draft.startSeconds,
-                            filePrefix = "${prefix}_$idx"
-                        ) ?: project.thumbnailPath
-                    }
-                } else {
-                    drafts.map { project.thumbnailPath }
-                }
-
-                _processingState.value = ProcessingState.Running(
-                    stepIndex = 3,
-                    statusLabel = "Saving remaining parts",
-                    detailLabel = "Adding ${drafts.size} clips to ${project.title}…",
-                    sourceTitle = project.title,
-                    requestedClipCount = drafts.size
-                )
-
-                val newEntities = drafts.mapIndexed { idx, draft ->
-                    GeneratedClipEntity(
-                        projectId = projectId,
-                        sourceType = project.sourceType,
-                        sourceUriOrUrl = project.sourceUriOrUrl,
-                        youtubeVideoId = project.youtubeVideoId,
-                        projectTitle = project.title,
-                        projectDurationSeconds = totalDuration,
-                        title = draft.title,
-                        startSeconds = draft.startSeconds,
-                        endSeconds = draft.endSeconds,
-                        highlightScore = draft.highlightScore,
-                        highlightReason = draft.highlightReason,
-                        captionHook = draft.captionHook,
-                        captionText = draft.captionText,
-                        captionStyle = style.name,
-                        aspectRatio = aspectRatio,
-                        fitMode = fitMode,
-                        exportQuality = exportQuality,
-                        thumbnailPath = thumbnails.getOrNull(idx)
-                    )
-                }
-
-                repository.insertClips(newEntities)
-
-                _processingState.value = ProcessingState.Completed(
-                    projectId = projectId,
-                    generatedCount = newEntities.size,
-                    projectTitle = project.title
-                )
-                ClipNotificationHelper.showClipsReady(
-                    context = context,
-                    projectId = projectId,
-                    projectTitle = project.title,
-                    clipCount = newEntities.size
+                    clipCount = totalParts
                 )
             } catch (e: CancellationException) {
                 _processingState.value = ProcessingState.Idle
                 throw e
             } catch (e: Exception) {
-                Log.e(TAG, "Failed to clip remaining parts", e)
-                val msg = e.localizedMessage ?: "Could not generate remaining video clips."
+                Log.e(TAG, "Failed to split video", e)
+                val msg = e.localizedMessage?.takeIf { it.isNotBlank() }
+                    ?: "Could not split this video. Please try again."
                 _processingState.value = ProcessingState.Error(msg)
-                ClipNotificationHelper.showError(context, "Could not clip remaining parts", msg)
+                ClipNotificationHelper.showError(context, "Could not finish splitting", msg)
             }
         }
     }
 
-    private fun computeUncoveredSegments(
-        totalDurationSeconds: Int,
-        existingRanges: List<Pair<Int, Int>>,
-        chunkSeconds: Int
-    ): List<Pair<Int, Int>> {
-        val safeChunk = chunkSeconds.coerceAtLeast(15)
-        val merged = mutableListOf<Pair<Int, Int>>()
-        existingRanges
-            .map { (s, e) -> s.coerceIn(0, totalDurationSeconds) to e.coerceIn(0, totalDurationSeconds) }
-            .filter { (s, e) -> e > s }
-            .sortedBy { it.first }
-            .forEach { (s, e) ->
-                if (merged.isEmpty() || s > merged.last().second) {
-                    merged.add(s to e)
-                } else {
-                    val last = merged.removeAt(merged.lastIndex)
-                    merged.add(last.first to maxOf(last.second, e))
-                }
-            }
-
-        val gaps = mutableListOf<Pair<Int, Int>>()
-        var cursor = 0
-        for ((coveredStart, coveredEnd) in merged) {
-            if (coveredStart - cursor >= 10) {
-                gaps.add(cursor to coveredStart)
-            }
-            cursor = maxOf(cursor, coveredEnd)
-        }
-        if (totalDurationSeconds - cursor >= 10) {
-            gaps.add(cursor to totalDurationSeconds)
-        }
-
-        val segments = mutableListOf<Pair<Int, Int>>()
-        for ((gapStart, gapEnd) in gaps) {
-            var pos = gapStart
-            while (pos < gapEnd) {
-                val end = (pos + safeChunk).coerceAtMost(gapEnd)
-                if (end - pos >= 10) {
-                    segments.add(pos to end)
-                }
-                pos = end
-            }
-        }
-        return segments
-    }
-
-    fun cancelGeneration() {
-        activeGenerationJob?.cancel()
-        activeGenerationJob = null
+    fun cancelProcessing() {
+        activeSplitJob?.cancel()
+        activeSplitJob = null
         _processingState.value = ProcessingState.Idle
     }
 
@@ -913,42 +636,6 @@ class ClipForgeViewModel(application: Application) : AndroidViewModel(applicatio
         }
     }
 
-    fun regenerateCaption(
-        clip: GeneratedClipEntity,
-        startSeconds: Int,
-        endSeconds: Int,
-        currentCaption: String,
-        style: CaptionStyle,
-        onResult: (hook: String, caption: String) -> Unit
-    ) {
-        if (_isRegeneratingCaption.value) return
-        viewModelScope.launch {
-            _isRegeneratingCaption.value = true
-            try {
-                val draft = aiService.regenerateCaption(
-                    clipTitle = clip.title,
-                    highlightReason = clip.highlightReason,
-                    startSeconds = startSeconds,
-                    endSeconds = endSeconds,
-                    existingCaption = currentCaption,
-                    style = style
-                )
-                onResult(draft.captionHook, draft.captionText)
-                _editorMessage.value = "Fresh AI caption ready"
-            } catch (e: TimeoutCancellationException) {
-                Log.e(TAG, "Caption regeneration timed out", e)
-                _editorMessage.value = "AI request timed out. Please try again."
-            } catch (e: CancellationException) {
-                throw e
-            } catch (e: Exception) {
-                Log.e(TAG, "Caption regeneration failed", e)
-                _editorMessage.value = e.localizedMessage ?: "Failed to regenerate caption."
-            } finally {
-                _isRegeneratingCaption.value = false
-            }
-        }
-    }
-
     fun exportLocalClip(
         clip: GeneratedClipEntity,
         startSeconds: Int,
@@ -958,7 +645,7 @@ class ClipForgeViewModel(application: Application) : AndroidViewModel(applicatio
         quality: ExportQuality
     ) {
         if (clip.sourceType != VideoSourceType.LOCAL.name) {
-            _exportState.value = ExportState.Error("Attach your video file to export a real MP4 clip, or save the highlight plan.")
+            _exportState.value = ExportState.Error("Attach your video file to export a real MP4 clip, or save the clip plan.")
             return
         }
         val context = getApplication<Application>()
@@ -1069,15 +756,15 @@ class ClipForgeViewModel(application: Application) : AndroidViewModel(applicatio
                 _exportState.value = ExportState.Done(
                     displayPath = result.displayPath,
                     outputUri = result.outputUri,
-                    appliedQualityLabel = "Highlight Plan (.txt)",
+                    appliedQualityLabel = "Clip Plan (.txt)",
                     note = "Saved to Downloads/ClipForge. To export a real 4K MP4 clip, tap 'Attach Video File'.",
                     isVideo = false
                 )
-                _editorMessage.value = "Saved highlight plan to ${result.displayPath}"
+                _editorMessage.value = "Saved clip plan to ${result.displayPath}"
             } catch (e: Exception) {
-                Log.e(TAG, "Failed to export highlight plan", e)
+                Log.e(TAG, "Failed to export clip plan", e)
                 _exportState.value = ExportState.Error(
-                    e.localizedMessage ?: "Could not save highlight plan."
+                    e.localizedMessage ?: "Could not save clip plan."
                 )
             }
         }
@@ -1092,13 +779,6 @@ class ClipForgeViewModel(application: Application) : AndroidViewModel(applicatio
     }
 
     // Presets
-    fun updateDefaultClipCount(count: Int) {
-        val safe = count.coerceIn(1, 10)
-        prefs.edit().putInt(KEY_DEFAULT_COUNT, safe).apply()
-        _presets.update { it.copy(defaultClipCount = safe) }
-        _studioState.update { it.copy(clipCount = safe) }
-    }
-
     fun updateDefaultDuration(seconds: Int) {
         val safe = seconds.coerceIn(15, 180)
         prefs.edit().putInt(KEY_DEFAULT_LENGTH, safe).apply()
@@ -1131,7 +811,6 @@ class ClipForgeViewModel(application: Application) : AndroidViewModel(applicatio
     }
 
     private fun loadPresets(): CreatorPresetsState {
-        val count = prefs.getInt(KEY_DEFAULT_COUNT, 3).coerceIn(1, 10)
         val length = prefs.getInt(KEY_DEFAULT_LENGTH, 60).coerceIn(15, 180)
         val styleName = prefs.getString(KEY_DEFAULT_CAPTION_STYLE, CaptionStyle.PUNCHY_VIRAL.name)
         val ratioName = prefs.getString(KEY_DEFAULT_ASPECT_RATIO, ClipAspectRatio.VERTICAL_9_16.name)
@@ -1142,7 +821,6 @@ class ClipForgeViewModel(application: Application) : AndroidViewModel(applicatio
         val fit = ScreenFitMode.entries.firstOrNull { it.name == fitName } ?: ScreenFitMode.FILL_CROP
         val quality = ExportQuality.entries.firstOrNull { it.name == qualityName } ?: ExportQuality.QUALITY_4K
         return CreatorPresetsState(
-            defaultClipCount = count,
             defaultDurationSeconds = length,
             defaultCaptionStyle = style,
             defaultAspectRatio = ratio,
@@ -1151,58 +829,19 @@ class ClipForgeViewModel(application: Application) : AndroidViewModel(applicatio
         )
     }
 
-    private fun hasActiveNetwork(context: Context): Boolean {
-        return try {
-            val cm = context.getSystemService(ConnectivityManager::class.java) ?: return true
-            val network = cm.activeNetwork ?: return false
-            val caps = cm.getNetworkCapabilities(network) ?: return false
-            caps.hasCapability(NetworkCapabilities.NET_CAPABILITY_INTERNET) &&
-                caps.hasCapability(NetworkCapabilities.NET_CAPABILITY_VALIDATED)
-        } catch (_: Exception) {
-            // Avoid falsely claiming offline if capability lookup fails on an older ROM.
-            true
-        }
+    private fun formatClock(totalSeconds: Int): String {
+        val safe = totalSeconds.coerceAtLeast(0)
+        val h = safe / 3600
+        val m = (safe % 3600) / 60
+        val s = safe % 60
+        return if (h > 0) String.format("%d:%02d:%02d", h, m, s)
+        else String.format("%02d:%02d", m, s)
     }
 
-    private fun networkSummary(context: Context): String {
-        return try {
-            val cm = context.getSystemService(ConnectivityManager::class.java) ?: return "unknown"
-            val network = cm.activeNetwork ?: return "NO_ACTIVE_NETWORK"
-            val caps = cm.getNetworkCapabilities(network) ?: return "NO_CAPS"
-            val transport = when {
-                caps.hasTransport(NetworkCapabilities.TRANSPORT_WIFI) -> "WiFi"
-                caps.hasTransport(NetworkCapabilities.TRANSPORT_CELLULAR) -> "Cellular"
-                caps.hasTransport(NetworkCapabilities.TRANSPORT_ETHERNET) -> "Ethernet"
-                caps.hasTransport(NetworkCapabilities.TRANSPORT_VPN) -> "VPN"
-                else -> "Other"
-            }
-            val inet = caps.hasCapability(NetworkCapabilities.NET_CAPABILITY_INTERNET)
-            val valid = caps.hasCapability(NetworkCapabilities.NET_CAPABILITY_VALIDATED)
-            "$transport (internet=$inet, validated=$valid)"
-        } catch (e: Exception) {
-            "err: ${e.javaClass.simpleName}"
+    private fun formatShortDuration(seconds: Int): String {
+        return when {
+            seconds % 60 == 0 -> "${seconds / 60}-minute"
+            else -> "${seconds}s"
         }
-    }
-
-    private fun buildDiagnosticsReport(
-        context: Context,
-        sourceType: String,
-        durationSeconds: Int,
-        clipCount: Int,
-        targetLength: Int,
-        frameCount: Int,
-        samplingMs: Long,
-        skipKeyframes: Boolean,
-        errorSummary: String
-    ): String = buildString {
-        appendLine("Build: v${BuildConfig.VERSION_NAME} (#${BuildConfig.VERSION_CODE}, ${if (BuildConfig.DEBUG) "debug" else "release"})")
-        appendLine("Net: ${networkSummary(context)}")
-        appendLine("AppCheck: ${snapshotAppCheckStatus()}")
-        appendLine("Video: $sourceType, ${durationSeconds}s, req=${clipCount}×${targetLength}s")
-        appendLine("Frames: ${if (skipKeyframes) "skipped" else "$frameCount (${aiService.lastPayloadKb}KB, sample=${samplingMs}ms)"}")
-        if (aiService.lastDiagnosticTrace.isNotBlank()) {
-            appendLine(aiService.lastDiagnosticTrace)
-        }
-        append("Err: $errorSummary")
     }
 }

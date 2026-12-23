@@ -17,7 +17,6 @@ import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material.icons.Icons
-import androidx.compose.material.icons.filled.AutoAwesome
 import androidx.compose.material.icons.filled.PlayArrow
 import androidx.compose.material.icons.filled.VideoFile
 import androidx.compose.material3.Icon
@@ -54,45 +53,6 @@ import com.example.ui.theme.TimecodeTextStyle
 import kotlin.math.abs
 import kotlin.math.roundToInt
 import kotlin.math.sin
-
-@Composable
-fun ScoreBadge(
-    score: Int,
-    modifier: Modifier = Modifier
-) {
-    val accentColor = when {
-        score >= 88 -> NeonMint
-        score >= 78 -> ElectricViolet
-        else -> AmberScore
-    }
-    Surface(
-        modifier = modifier,
-        shape = RoundedCornerShape(50),
-        color = accentColor.copy(alpha = 0.16f),
-        border = androidx.compose.foundation.BorderStroke(1.dp, accentColor.copy(alpha = 0.45f))
-    ) {
-        Row(
-            modifier = Modifier.padding(horizontal = 8.dp, vertical = 4.dp),
-            verticalAlignment = Alignment.CenterVertically,
-            horizontalArrangement = Arrangement.spacedBy(3.dp)
-        ) {
-            Icon(
-                imageVector = Icons.Filled.AutoAwesome,
-                contentDescription = null,
-                tint = accentColor,
-                modifier = Modifier.size(12.dp)
-            )
-            Text(
-                text = "$score",
-                style = TimecodeTextStyle.copy(
-                    color = accentColor,
-                    fontWeight = FontWeight.Bold,
-                    fontSize = 11.sp
-                )
-            )
-        }
-    }
-}
 
 @Composable
 fun SourceBadge(

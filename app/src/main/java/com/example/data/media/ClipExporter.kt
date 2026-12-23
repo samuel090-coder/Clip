@@ -221,7 +221,7 @@ object ClipExporter {
             .ifBlank { "clipforge_plan" }
         val fileName = "${safeName}_${System.currentTimeMillis()}.txt"
         val content = buildString {
-            appendLine("ClipForge Highlight Plan ($sourceLabel)")
+            appendLine("ClipForge Clip Plan ($sourceLabel)")
             appendLine("================================")
             appendLine("Title: $clipTitle")
             appendLine("Source ($sourceLabel): $youtubeUrl")
@@ -234,7 +234,7 @@ object ClipExporter {
             appendLine("Custom Caption:")
             appendLine(captionText)
             appendLine()
-            appendLine("Why AI Selected This Moment:")
+            appendLine("Segment Notes:")
             appendLine(highlightReason)
         }
 
@@ -247,7 +247,7 @@ object ClipExporter {
             }
             val resolver = context.contentResolver
             val uri = resolver.insert(MediaStore.Downloads.EXTERNAL_CONTENT_URI, values)
-                ?: throw IllegalStateException("Could not save highlight plan to Downloads.")
+                ?: throw IllegalStateException("Could not save clip plan to Downloads.")
             try {
                 resolver.openOutputStream(uri)?.use { out ->
                     out.write(content.toByteArray(Charsets.UTF_8))

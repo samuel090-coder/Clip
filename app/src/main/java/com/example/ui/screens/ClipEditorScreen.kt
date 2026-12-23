@@ -41,7 +41,6 @@ import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.automirrored.filled.ArrowBack
 import androidx.compose.material.icons.automirrored.filled.OpenInNew
 import androidx.compose.material.icons.filled.Add
-import androidx.compose.material.icons.filled.AutoAwesome
 import androidx.compose.material.icons.filled.Bookmark
 import androidx.compose.material.icons.filled.BookmarkBorder
 import androidx.compose.material.icons.filled.Check
@@ -112,7 +111,6 @@ import com.example.data.local.GeneratedClipEntity
 import com.example.data.local.ScreenFitMode
 import com.example.data.local.VideoSourceType
 import com.example.data.media.SocialLinkUtils
-import com.example.ui.components.ScoreBadge
 import com.example.ui.components.SocialEmbedPlayer
 import com.example.ui.components.SourceBadge
 import com.example.ui.components.WaveformTimelineBar
@@ -135,7 +133,6 @@ import java.io.File
 fun ClipEditorScreen(
     clip: GeneratedClipEntity?,
     exportState: ExportState,
-    isRegeneratingCaption: Boolean,
     editorMessage: String?,
     onBack: () -> Unit,
     onToggleFavorite: (GeneratedClipEntity) -> Unit,
@@ -150,14 +147,6 @@ fun ClipEditorScreen(
         aspectRatio: ClipAspectRatio,
         fitMode: ScreenFitMode,
         exportQuality: ExportQuality
-    ) -> Unit,
-    onRegenerateCaption: (
-        clip: GeneratedClipEntity,
-        startSeconds: Int,
-        endSeconds: Int,
-        currentCaption: String,
-        style: CaptionStyle,
-        onResult: (hook: String, caption: String) -> Unit
     ) -> Unit,
     onExportClip: (
         clip: GeneratedClipEntity,
@@ -428,7 +417,7 @@ fun ClipEditorScreen(
                                     text = if (isLocal) {
                                         "Preview your clip (tap Fullscreen anytime), then tap Export to download the MP4 to your phone."
                                     } else {
-                                        "Watch the official ${platform.displayName} preview inside the app. To download a real MP4 clip, attach your own video file — or save the highlight plan."
+                                        "Watch the official ${platform.displayName} preview inside the app. To download a real MP4 clip, attach your own video file — or save the clip plan."
                                     },
                                     style = MaterialTheme.typography.bodySmall.copy(
                                         color = MaterialTheme.colorScheme.onSurface
@@ -469,11 +458,10 @@ fun ClipEditorScreen(
                             // Keep badges cleanly above the video so zero text overlaps the video frame.
                             Row(
                                 modifier = Modifier.fillMaxWidth(),
-                                horizontalArrangement = Arrangement.SpaceBetween,
+                                horizontalArrangement = Arrangement.Start,
                                 verticalAlignment = Alignment.CenterVertically
                             ) {
                                 SourceBadge(sourceType = clip.sourceType)
-                                ScoreBadge(score = clip.highlightScore)
                             }
 
                             if (!isFullscreenPreview) {
@@ -843,7 +831,7 @@ fun ClipEditorScreen(
                                         )
                                     }
                                     Text(
-                                        text = "${platform.displayName} streams cannot be recorded or ripped inside the app. Play your preview above, save the highlight plan, or attach your video file below to export a real 4K MP4 clip.",
+                                        text = "${platform.displayName} streams cannot be recorded or ripped inside the app. Play your preview above, save the clip plan, or attach your video file below to export a real 4K MP4 clip.",
                                         style = MaterialTheme.typography.bodySmall.copy(
                                             color = MaterialTheme.colorScheme.onSurfaceVariant
                                         )
@@ -871,42 +859,6 @@ fun ClipEditorScreen(
                     }
                 }
 
-                // AI Highlight Insight Banner
-                item {
-                    Surface(
-                        shape = RoundedCornerShape(16.dp),
-                        color = ElectricViolet.copy(alpha = 0.14f),
-                        border = BorderStroke(1.dp, ElectricViolet.copy(alpha = 0.4f))
-                    ) {
-                        Row(
-                            modifier = Modifier
-                                .fillMaxWidth()
-                                .padding(14.dp),
-                            horizontalArrangement = Arrangement.spacedBy(10.dp),
-                            verticalAlignment = Alignment.Top
-                        ) {
-                            Icon(
-                                imageVector = Icons.Filled.AutoAwesome,
-                                contentDescription = null,
-                                tint = NeonMint,
-                                modifier = Modifier
-                                    .padding(top = 2.dp)
-                                    .size(18.dp)
-                            )
-                            Column(verticalArrangement = Arrangement.spacedBy(2.dp)) {
-                                Text(
-                                    text = "Why AI picked this clip • Score ${clip.highlightScore}/99",
-                                    style = MaterialTheme.typography.labelLarge.copy(color = NeonMint)
-                                )
-                                Text(
-                                    text = clip.highlightReason,
-                                    style = MaterialTheme.typography.bodyMedium.copy(color = Color.White)
-                                )
-                            }
-                        }
-                    }
-                }
-
                 // Waveform Trim Timeline Card
                 item {
                     Surface(
@@ -918,7 +870,7 @@ fun ClipEditorScreen(
                             modifier = Modifier.padding(16.dp),
                             verticalArrangement = Arrangement.spacedBy(12.dp)
                         ) {
-                            Text("Trim Highlight Window", style = MaterialTheme.typography.titleMedium)
+                            Text("Trim Clip Window", style = MaterialTheme.typography.titleMedium)
 
                             WaveformTimelineBar(
                                 totalDurationSeconds = clip.projectDurationSeconds,
@@ -968,53 +920,7 @@ fun ClipEditorScreen(
                             modifier = Modifier.padding(16.dp),
                             verticalArrangement = Arrangement.spacedBy(12.dp)
                         ) {
-                            Row(
-                                modifier = Modifier.fillMaxWidth(),
-                                horizontalArrangement = Arrangement.SpaceBetween,
-                                verticalAlignment = Alignment.CenterVertically
-                            ) {
-                                Text("Title & AI Caption", style = MaterialTheme.typography.titleMedium)
-                                OutlinedButton(
-                                    onClick = {
-                                        onRegenerateCaption(
-                                            clip,
-                                            startSeconds,
-                                            endSeconds,
-                                            captionText,
-                                            captionStyle
-                                        ) { newHook, newCaption ->
-                                            captionHook = newHook
-                                            captionText = newCaption
-                                        }
-                                    },
-                                    enabled = !isRegeneratingCaption,
-                                    shape = RoundedCornerShape(12.dp),
-                                    contentPadding = PaddingValues(horizontal = 12.dp),
-                                    modifier = Modifier
-                                        .height(48.dp)
-                                        .testTag("regenerate_caption_button")
-                                ) {
-                                    if (isRegeneratingCaption) {
-                                        CircularProgressIndicator(
-                                            color = NeonMint,
-                                            strokeWidth = 2.dp,
-                                            modifier = Modifier.size(16.dp)
-                                        )
-                                    } else {
-                                        Icon(
-                                            imageVector = Icons.Filled.AutoAwesome,
-                                            contentDescription = null,
-                                            tint = NeonMint,
-                                            modifier = Modifier.size(16.dp)
-                                        )
-                                    }
-                                    Spacer(Modifier.width(6.dp))
-                                    Text(
-                                        text = stringResource(R.string.editor_regenerate_caption),
-                                        style = MaterialTheme.typography.labelMedium
-                                    )
-                                }
-                            }
+                            Text("Title & Caption", style = MaterialTheme.typography.titleMedium)
 
                             // Style chips
                             Row(
@@ -1511,7 +1417,7 @@ fun ClipEditorScreen(
                     text = if (isLocal) {
                         "Export this trimmed ${exportQuality.shortLabel} clip to Movies/ClipForge on your phone, or cancel to go back to your results."
                     } else {
-                        "Save this ${platform.displayName} highlight plan (.txt with timestamps, hook, and caption) to Downloads/ClipForge. To export a real MP4 clip, attach your own video file in the editor. Tap Cancel to return to your results."
+                        "Save this ${platform.displayName} clip plan (.txt with timestamps, hook, and caption) to Downloads/ClipForge. To export a real MP4 clip, attach your own video file in the editor. Tap Cancel to return to your results."
                     },
                     style = MaterialTheme.typography.bodyMedium.copy(
                         color = MaterialTheme.colorScheme.onSurfaceVariant
