@@ -1011,8 +1011,9 @@ private fun SplitSettingsCard(
                     horizontalArrangement = Arrangement.spacedBy(8.dp)
                 ) {
                     ScreenFitMode.entries.forEach { mode ->
+                        val chipLabel = if (mode == ScreenFitMode.DYNAMIC_SPLIT) "Auto Split" else mode.shortLabel
                         StudioOptionChip(
-                            label = mode.label,
+                            label = chipLabel,
                             selected = uiState.fitMode == mode,
                             accent = NeonMint,
                             onClick = { onFitModeChanged(mode) },
@@ -1023,7 +1024,11 @@ private fun SplitSettingsCard(
                     }
                 }
                 Text(
-                    text = uiState.fitMode.description,
+                    text = if (uiState.fitMode == ScreenFitMode.DYNAMIC_SPLIT && uiState.aspectRatio == ClipAspectRatio.LANDSCAPE_16_9) {
+                        "Landscape 16:9 stays full single-view automatically."
+                    } else {
+                        uiState.fitMode.description
+                    },
                     style = MaterialTheme.typography.bodySmall.copy(
                         color = MaterialTheme.colorScheme.onSurfaceVariant
                     )

@@ -119,6 +119,7 @@ object ClipExporter {
                     widthPx = widthPx,
                     heightPx = heightPx,
                     fitMode = fitMode,
+                    aspectRatio = aspectRatio,
                     bitrateBps = attemptQuality.bitrateBps,
                     applyPresentationEffect = true,
                     onProgress = onProgress
@@ -177,6 +178,7 @@ object ClipExporter {
                 widthPx = 0,
                 heightPx = 0,
                 fitMode = fitMode,
+                aspectRatio = aspectRatio,
                 bitrateBps = 0,
                 applyPresentationEffect = false,
                 onProgress = onProgress
@@ -293,6 +295,7 @@ object ClipExporter {
         widthPx: Int,
         heightPx: Int,
         fitMode: ScreenFitMode,
+        aspectRatio: ClipAspectRatio,
         bitrateBps: Int,
         applyPresentationEffect: Boolean,
         onProgress: (Float) -> Unit
@@ -309,13 +312,23 @@ object ClipExporter {
 
         val editedItemBuilder = EditedMediaItem.Builder(mediaItem)
         if (applyPresentationEffect && widthPx > 0 && heightPx > 0) {
-            val layoutMode = when (fitMode) {
-                ScreenFitMode.FILL_CROP -> Presentation.LAYOUT_SCALE_TO_FIT_WITH_CROP
-                ScreenFitMode.SCREEN_FIT -> Presentation.LAYOUT_SCALE_TO_FIT
+            val videoEffects: List<Effect> = if (
+                fitMode == ScreenFitMode.DYNAMIC_SPLIT && aspectRatio != ClipAspectRatio.LANDSCAPE_16_9
+            ) {
+                listOf(
+                    DynamicSplitScreenEffect(
+                        targetWidth = widthPx,
+                        targetHeight = heightPx,
+                        targetAspectRatio = aspectRatio.ratio
+                    )
+                )
+            } else {
+                val layoutMode = when (fitMode) {
+                    ScreenFitMode.SCREEN_FIT -> Presentation.LAYOUT_SCALE_TO_FIT
+                    else -> Presentation.LAYOUT_SCALE_TO_FIT_WITH_CROP
+                }
+                listOf(Presentation.createForWidthAndHeight(widthPx, heightPx, layoutMode))
             }
-            val videoEffects: List<Effect> = listOf(
-                Presentation.createForWidthAndHeight(widthPx, heightPx, layoutMode)
-            )
             editedItemBuilder.setEffects(Effects(emptyList(), videoEffects))
         }
         val editedItem = editedItemBuilder.build()

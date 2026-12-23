@@ -97,7 +97,7 @@ data class StudioUiState(
     val targetDurationSeconds: Int = 60,
     val captionStyle: CaptionStyle = CaptionStyle.PUNCHY_VIRAL,
     val aspectRatio: ClipAspectRatio = ClipAspectRatio.VERTICAL_9_16,
-    val fitMode: ScreenFitMode = ScreenFitMode.FILL_CROP,
+    val fitMode: ScreenFitMode = ScreenFitMode.DYNAMIC_SPLIT,
     val exportQuality: ExportQuality = ExportQuality.QUALITY_4K,
     val validationError: String? = null
 ) {
@@ -116,7 +116,7 @@ data class CreatorPresetsState(
     val defaultDurationSeconds: Int = 60,
     val defaultCaptionStyle: CaptionStyle = CaptionStyle.PUNCHY_VIRAL,
     val defaultAspectRatio: ClipAspectRatio = ClipAspectRatio.VERTICAL_9_16,
-    val defaultFitMode: ScreenFitMode = ScreenFitMode.FILL_CROP,
+    val defaultFitMode: ScreenFitMode = ScreenFitMode.DYNAMIC_SPLIT,
     val defaultExportQuality: ExportQuality = ExportQuality.QUALITY_4K
 )
 
@@ -814,11 +814,11 @@ class ClipForgeViewModel(application: Application) : AndroidViewModel(applicatio
         val length = prefs.getInt(KEY_DEFAULT_LENGTH, 60).coerceIn(15, 180)
         val styleName = prefs.getString(KEY_DEFAULT_CAPTION_STYLE, CaptionStyle.PUNCHY_VIRAL.name)
         val ratioName = prefs.getString(KEY_DEFAULT_ASPECT_RATIO, ClipAspectRatio.VERTICAL_9_16.name)
-        val fitName = prefs.getString(KEY_DEFAULT_FIT_MODE, ScreenFitMode.FILL_CROP.name)
+        val fitName = prefs.getString(KEY_DEFAULT_FIT_MODE, ScreenFitMode.DYNAMIC_SPLIT.name)
         val qualityName = prefs.getString(KEY_DEFAULT_EXPORT_QUALITY, ExportQuality.QUALITY_4K.name)
         val style = CaptionStyle.entries.firstOrNull { it.name == styleName } ?: CaptionStyle.PUNCHY_VIRAL
         val ratio = ClipAspectRatio.entries.firstOrNull { it.name == ratioName } ?: ClipAspectRatio.VERTICAL_9_16
-        val fit = ScreenFitMode.entries.firstOrNull { it.name == fitName } ?: ScreenFitMode.FILL_CROP
+        val fit = ScreenFitMode.entries.firstOrNull { it.name == fitName } ?: ScreenFitMode.DYNAMIC_SPLIT
         val quality = ExportQuality.entries.firstOrNull { it.name == qualityName } ?: ExportQuality.QUALITY_4K
         return CreatorPresetsState(
             defaultDurationSeconds = length,

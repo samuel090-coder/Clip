@@ -53,6 +53,7 @@ enum class ScreenFitMode(
     val shortLabel: String,
     val description: String
 ) {
+    DYNAMIC_SPLIT("Auto Split", "Split", "Mixes 2-panel & 3-panel views 5×/min (off on 16:9)"),
     FILL_CROP("Fill / Crop", "Fill", "Zoom to fill the entire frame edge-to-edge"),
     SCREEN_FIT("Screen Fit", "Fit", "Show the full video with letterbox padding")
 }
@@ -114,7 +115,7 @@ data class GeneratedClipEntity(
     val captionText: String,
     val captionStyle: String = CaptionStyle.PUNCHY_VIRAL.name,
     val aspectRatio: String = ClipAspectRatio.VERTICAL_9_16.name,
-    val fitMode: String = ScreenFitMode.FILL_CROP.name,
+    val fitMode: String = ScreenFitMode.DYNAMIC_SPLIT.name,
     val exportQuality: String = ExportQuality.QUALITY_4K.name,
     val thumbnailPath: String? = null,
     val isFavorite: Boolean = false,

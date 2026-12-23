@@ -110,7 +110,9 @@ import com.example.data.local.ExportQuality
 import com.example.data.local.GeneratedClipEntity
 import com.example.data.local.ScreenFitMode
 import com.example.data.local.VideoSourceType
+import com.example.data.media.DynamicSplitScreenEffect
 import com.example.data.media.SocialLinkUtils
+import com.example.data.media.SplitLayoutSchedule
 import com.example.ui.components.SocialEmbedPlayer
 import com.example.ui.components.SourceBadge
 import com.example.ui.components.WaveformTimelineBar
@@ -215,7 +217,7 @@ fun ClipEditorScreen(
     }
     var fitMode by remember(clip.id) {
         mutableStateOf(
-            ScreenFitMode.entries.firstOrNull { it.name == clip.fitMode } ?: ScreenFitMode.FILL_CROP
+            ScreenFitMode.entries.firstOrNull { it.name == clip.fitMode } ?: ScreenFitMode.DYNAMIC_SPLIT
         )
     }
     var exportQuality by remember(clip.id) {
@@ -259,11 +261,28 @@ fun ClipEditorScreen(
         }
     }
 
+    val useDynamicSplit = fitMode == ScreenFitMode.DYNAMIC_SPLIT && aspectRatio != ClipAspectRatio.LANDSCAPE_16_9
+
     // ExoPlayer for local video playback clipped to [startSeconds, endSeconds]
-    val exoPlayer = remember(clip.id, isLocal) {
+    // Recreated when aspectRatio/fitMode toggles so GL split-screen effects apply cleanly before prepare().
+    val exoPlayer = remember(clip.id, isLocal, useDynamicSplit, aspectRatio) {
         if (isLocal) {
             ExoPlayer.Builder(context).build().apply {
                 repeatMode = Player.REPEAT_MODE_ONE
+                if (useDynamicSplit) {
+                    try {
+                        setVideoEffects(
+                            listOf(
+                                DynamicSplitScreenEffect(
+                                    targetWidth = 0,
+                                    targetHeight = 0,
+                                    targetAspectRatio = aspectRatio.ratio
+                                )
+                            )
+                        )
+                    } catch (_: Exception) {
+                    }
+                }
                 addListener(object : Player.Listener {
                     override fun onIsPlayingChanged(playing: Boolean) {
                         isPlaying = playing
@@ -458,10 +477,28 @@ fun ClipEditorScreen(
                             // Keep badges cleanly above the video so zero text overlaps the video frame.
                             Row(
                                 modifier = Modifier.fillMaxWidth(),
-                                horizontalArrangement = Arrangement.Start,
+                                horizontalArrangement = Arrangement.spacedBy(8.dp),
                                 verticalAlignment = Alignment.CenterVertically
                             ) {
                                 SourceBadge(sourceType = clip.sourceType)
+                                if (useDynamicSplit) {
+                                    val elapsedMs = ((playheadSeconds - startSeconds).coerceAtLeast(0f) * 1000f).toLong()
+                                    val currentLayout = SplitLayoutSchedule.layoutAtOffsetMs(elapsedMs)
+                                    Surface(
+                                        shape = RoundedCornerShape(50),
+                                        color = NeonMint.copy(alpha = 0.14f),
+                                        border = BorderStroke(1.dp, NeonMint.copy(alpha = 0.4f))
+                                    ) {
+                                        Text(
+                                            text = "${currentLayout.displayLabel} • 5×/min",
+                                            style = MaterialTheme.typography.labelSmall.copy(
+                                                color = NeonMint,
+                                                fontWeight = FontWeight.SemiBold
+                                            ),
+                                            modifier = Modifier.padding(horizontal = 10.dp, vertical = 4.dp)
+                                        )
+                                    }
+                                }
                             }
 
                             if (!isFullscreenPreview) {
@@ -544,7 +581,7 @@ fun ClipEditorScreen(
                                                 )
                                         ) {
                                             if (isLocal && exoPlayer != null && playbackError == null) {
-                                                val desiredResizeMode = if (fitMode == ScreenFitMode.FILL_CROP) {
+                                                val desiredResizeMode = if (fitMode == ScreenFitMode.FILL_CROP && !useDynamicSplit) {
                                                     AspectRatioFrameLayout.RESIZE_MODE_ZOOM
                                                 } else {
                                                     AspectRatioFrameLayout.RESIZE_MODE_FIT
@@ -770,8 +807,9 @@ fun ClipEditorScreen(
                                 horizontalArrangement = Arrangement.spacedBy(8.dp)
                             ) {
                                 ScreenFitMode.entries.forEach { mode ->
+                                    val chipLabel = if (mode == ScreenFitMode.DYNAMIC_SPLIT) "Auto Split" else mode.shortLabel
                                     StudioOptionChip(
-                                        label = mode.label,
+                                        label = chipLabel,
                                         selected = fitMode == mode,
                                         accent = NeonMint,
                                         onClick = { fitMode = mode },
@@ -1319,7 +1357,7 @@ fun ClipEditorScreen(
                 ) {
                     when {
                         isLocal && exoPlayer != null && playbackError == null -> {
-                            val desiredResizeMode = if (fitMode == ScreenFitMode.FILL_CROP) {
+                            val desiredResizeMode = if (fitMode == ScreenFitMode.FILL_CROP && !useDynamicSplit) {
                                 AspectRatioFrameLayout.RESIZE_MODE_ZOOM
                             } else {
                                 AspectRatioFrameLayout.RESIZE_MODE_FIT

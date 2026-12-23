@@ -220,8 +220,9 @@ fun PresetsScreen(
                             horizontalArrangement = Arrangement.spacedBy(8.dp)
                         ) {
                             ScreenFitMode.entries.forEach { mode ->
+                                val chipLabel = if (mode == ScreenFitMode.DYNAMIC_SPLIT) "Auto Split" else mode.shortLabel
                                 StudioOptionChip(
-                                    label = mode.label,
+                                    label = chipLabel,
                                     selected = presets.defaultFitMode == mode,
                                     accent = NeonMint,
                                     onClick = { onDefaultFitModeChanged(mode) },
